@@ -30,9 +30,7 @@ route-target in the form `<datacenter_asn>:<vpc_vni>`. This route-target governs
 imported and exported for the VPC through BGP EVPN. This is the mechanism by which routing
 profiles and route-target configuration take effect.
 
-Because the VNI feeds directly into the route-target, VNI ranges must be coordinated with the
-network team before a site goes live. VNI ranges for internal and external VPCs must be distinct
-from each other and from any other pool on the site.
+Because the VNI feeds directly into the route-target, coordinate VNI ranges with the network team before a site goes live. The allocator permits values to overlap across pools, but an overlap between `vpc-vni` and `external-vpc-vni` blocks a routing-profile transition between those pools. Keep their ranges distinct and coordinate them with other uses of VNIs on the site.
 
 A supported FNN VPC can change to a routing profile that uses the other VNI pool. Core selects a destination VNI and retains the previous allocation until the operator explicitly releases it after verifying convergence. Refer to [Changing a VPC Routing Profile](changing_vpc_routing_profiles.md) for prerequisites and the procedure. Core blocks VPC deletion while an inactive allocation remains retained.
 
@@ -75,7 +73,7 @@ page but are listed here for completeness.
 
 ## Pool configuration
 
-Pools are defined in the API server TOML configuration file under `[pools.<name>]`.
+Define pools in `[pools.<name>]` tables in the file selected by `initial_objects_file`. Legacy pool tables in the API server configuration remain accepted but are deprecated. Omitting a backend selects Integrated. Refer to [Resource Pool Backends](../../configuration/resource-pool-backends.md) for configuration sources, selectors, and the gRPC support boundary.
 
 ### Schema
 
@@ -93,7 +91,7 @@ Each pool entry accepts the following fields.
 **`type`** — required. For VNI pools, this must be `"integer"`. The `ipv4` pool type is used for
 IP address pools and is not relevant here.
 
-**`ranges`** — a list of range objects. Each range has:
+**`ranges`** — a nonempty list of range objects when defining Integrated inventory. Integer pools do not accept `prefix`. These inventory checks run when the definition is applied; an edit to an existing seed is reported as drift without reapplying it. Each range has:
 
 - `start` — the first integer value in the range (inclusive).
 - `end` — the last integer value in the range (exclusive). The value at `end` is not included in
@@ -104,9 +102,7 @@ IP address pools and is not relevant here.
   `auto_assign` setting. Automatic selection uses only automatically assignable entries unless
   the VPC already owns a retained destination allocation, which it reuses.
 
-Multiple ranges may be provided for a single pool. The API server treats them as a single logical
-pool. Ranges within a pool must not overlap, and a pool's ranges must not overlap with the ranges
-of any other pool.
+Multiple ranges form one logical pool. Repeated Integrated values are ignored without changing their original assignment mode. The allocator does not enforce cross-pool value uniqueness; the separate routing-profile transition check rejects overlap between the internal and external VNI pools.
 
 ### Example configuration
 
@@ -152,34 +148,15 @@ The [Network Prerequisites](../../getting-started/prerequisites/network.md) desc
 
 **Pool exhaustion.** When a pool is exhausted, VPC creation requests that would draw from that pool fail immediately with a resource-exhausted error. No partial allocations occur. Recover by growing the pool or freeing allocations through normal VPC deletion or verified inactive-VNI release, then retry creation. Do not release an unverified inactive VNI to make space.
 
-The API server enforces a maximum pool size of 250,000 values per pool. VNI pools are 24-bit integers, so the theoretical maximum
-VNI value is 16,777,215, but the enforced maximum pool size is 250,000 values per pool regardless
-of the value range.
+For an Integrated integer pool, each range may contain up to 250,000 values. This is not a cap on the accumulated pool size, and integer pools do not accept prefixes. Configure usable VNIs from 1 through 16,777,215. Because `end` is exclusive, a range containing the largest VNI ends at `16777216`. The generic integer seed operation does not enforce these VNI-specific bounds.
 
 ---
 
 ## Startup behavior
 
-At startup, the API server reads the `[pools.*]` entries from the configuration file and writes
-or updates the pool definitions in the database.
+Authoritative startup seeds a new Integrated pool and saves its definition. Later configuration edits produce drift diagnostics and do not change its inventory. Removing a declaration does not delete its values. Use explicit growth to add capacity without restarting.
 
-The behavior when a pool already exists in the database is additive: existing entries are not
-removed or changed, and new values from the configuration are inserted. This means:
-
-- Adding a new range to an existing pool is safe. The new values are added to the database on the
-  next restart.
-- Removing a range from the configuration does not remove values from the database. Previously
-  defined values remain allocated or available in the pool.
-- Shrinking a range (moving `start` up or `end` down) has no effect on values already in the
-  database.
-
-The practical consequence is that pools can only grow, never shrink, through configuration changes
-alone. To reduce a pool, a manual database operation would be required. This is intentional: it
-prevents accidental deallocation of VNIs that may be in active use.
-
-When `listen_only = true` is set in the configuration, the API server skips registration of the configured pool inventory at startup.
-It uses existing pools in the database, assuming another instance has already populated them. Pool changes in this mode must be applied using
-the `nico-admin-cli resource-pool grow` command described below.
+A listen-only instance skips seeding and uses existing pools. It can still save a missing Integrated binding for existing inventory, so this mode is not entirely read-only. Refer to [Startup and Growth](../../configuration/resource-pool-backends.md#startup-and-growth) for saved definitions and remote registration readiness. No supported pool operation removes existing eligibility.
 
 ---
 
@@ -193,16 +170,16 @@ Run the following command to inspect resource pools:
 nico-admin-cli resource-pool list
 ```
 
-In v2.4, `nico-api` fails to start if a pool selects a gRPC backend. Integrated pools report known counts. The remote statuses below describe the inspection API for internal testing; [gRPC lifecycle integration](https://github.com/dsx-ai-factory/infra-controller/issues/7140) is tracked separately.
+Integrated pools report known counts. For provider pools, the status indicates whether Core could obtain counts from the provider. Refer to [Resource Pool Backends](../../configuration/resource-pool-backends.md#inspection-and-monitoring) for metric freshness.
 
-The [pool inspection API](https://github.com/dsx-ai-factory/infra-controller/issues/7138) lists pools that have local inventory or a saved record of which backend they use, ordered by NICo pool name. When connected to an older server without inspection support, the CLI falls back to local inventory only. That view labels pools `Integrated` and `Known`, omits saved backend names, and cannot show a pool with no inventory rows.
+The [pool inspection API](https://github.com/dsx-ai-factory/infra-controller/issues/7138) lists pools that have local inventory or a saved record of which backend they use, ordered by NICo pool name. When inspection returns `Unimplemented` or `PermissionDenied`, the CLI tries the legacy listing. Older servers can reject an unknown method through RBAC before it reaches the gRPC router. The legacy view contains local inventory only: it labels pools `Integrated` and `Known`, omits saved backend names, and cannot show a pool with no inventory rows. If the legacy request also fails, the command fails.
 
 The resource pool table contains the following columns:
 
 | Column | Description |
 |---|---|
 | Name | NICo's logical pool name |
-| Backend | Allocator type, `Integrated` or `gRPC`, followed by the backend name saved for the pool in parentheses when present |
+| Backend | Allocator type, `Integrated`, `gRPC`, or `PostgreSQL`, followed by the backend name saved for the pool in parentheses when present |
 | Remote Pool | Name used to look up the pool at its backend; Integrated pools repeat `Name` |
 | Min | Lowest value in stored local inventory, allocated or free; blank when absent |
 | Max | Highest value in stored local inventory, allocated or free; blank when absent |
@@ -240,23 +217,22 @@ To add capacity to an existing pool at runtime without restarting the API server
 nico-admin-cli resource-pool grow -f <toml-file>
 ```
 
-The argument to `-f` is the path to a TOML file containing the updated pool definition.
+The argument to `-f` is the path to a TOML file containing additional values. Its tables use top-level pool names, without the seed file's `pools` table.
 
 #### Constraints
 
-- **Ranges can only be extended, not reduced.** Attempting to remove values that are already in
-  the database has no effect. The grow operation is strictly additive.
-- **New ranges must not overlap existing pool ranges.** Adding a range whose values are already
-  present in the pool for a different pool name will result in a conflict error.
-- **The pool name must already exist in the database.** The grow operation adds values to an
-  existing pool; it cannot create a new pool name that was never defined in the configuration.
+- Growth adds only missing Integrated values and cannot remove or change existing entries. Repeated values preserve their original assignment mode.
+- An all-Integrated batch is atomic and can create a new Integrated pool.
+- Remote growth accepts one existing remote pool at a time and preserves its saved binding. Growth files do not accept backend selectors.
+
+Refer to [Grow a Pool](../../configuration/resource-pool-backends.md#grow-a-pool) for remote replay and pending-definition conflicts.
 
 #### Example
 
-To add 500 more VNIs to the internal VPC pool, create a TOML file containing the new range:
+To add a range of 500 VNIs to the internal VPC pool, create a TOML file containing the new range:
 
 ```toml
-[pools.vpc-vni]
+[vpc-vni]
 type = "integer"
 ranges = [{ start = "2025500", end = "2026000" }]
 ```
@@ -267,8 +243,7 @@ Then run:
 nico-admin-cli resource-pool grow -f grow-vpc-vni.toml
 ```
 
-The server will insert values 2025500 through 2025999 into the `vpc-vni` pool. The previously
-defined range (2024500–2025499) is not affected.
+The server inserts any missing values from 2025500 through 2025999 into `vpc-vni`. Already present values and the previously defined range (2024500–2025499) are unchanged.
 
 After the grow operation completes, run `nico-admin-cli resource-pool list` to confirm the new size
 is reflected in the output.
@@ -342,16 +317,10 @@ but only the `vpc-vni` pool was grown, the growth will not help.
 
 ### The external-vpc-vni pool is missing or full at startup
 
-The `external-vpc-vni` pool is optional. If the site has no external VPCs, the pool does not need
-to be defined. However, if the API server is started without this pool and a request arrives for
-an external VPC, the request will fail.
+The `external-vpc-vni` pool is optional. Its absence or exhaustion does not by itself block startup, but creation of an external VPC requires an eligible free value.
 
-If you need to add this pool after the site is already running, add the definition to the
-configuration file and restart the server, or use `nico-admin-cli resource-pool grow -f <file>` to
-populate the pool without a restart.
+If the pool has never been seeded, add its definition to the initial-objects file and restart, or create an Integrated pool through `nico-admin-cli resource-pool grow -f <file>`. If the pool already exists but is full, use explicit growth or release an allocation through its normal lifecycle. Editing its seed declaration and restarting does not add capacity.
 
 ### Pool size appears smaller than expected after a config change
 
-Reducing or removing a range in the configuration file has no effect at startup. Only new values
-are inserted. Verify the effective pool state with `nico-admin-cli resource-pool list`, not the
-configuration file alone.
+Editing an existing seed definition does not grow or shrink its inventory. Use explicit growth for additional values. Verify the effective pool state with `nico-admin-cli resource-pool list`, not the configuration file alone.
