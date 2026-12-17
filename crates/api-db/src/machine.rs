@@ -3216,6 +3216,7 @@ pub async fn trigger_dpu_reprovisioning_request(
         initiator: initiator.to_string(),
         update_firmware,
         started_at: None,
+        accepted_restart: None,
         user_approval_received: false,
         restart_reprovision_requested_at: reprovision_time,
     };
@@ -3247,7 +3248,7 @@ pub async fn update_dpu_reprovision_explicit_start_time(
 ) -> Result<(), DatabaseError> {
     let query = r#"UPDATE machines
                         SET reprovisioning_requested=
-                                    jsonb_set(reprovisioning_requested,
+                                    jsonb_set(reprovisioning_requested - 'accepted_restart',
                                                 '{started_at}', $2, true)
                        WHERE id=$1 RETURNING id"#;
     let _id = sqlx::query_as::<_, MachineId>(query)
@@ -3258,6 +3259,126 @@ pub async fn update_dpu_reprovision_explicit_start_time(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(())
+}
+
+/// Record the BMC's acceptance of a restart on the request captured before the send.
+/// Start with a fresh transaction. This waits for writers to this DPU alone and
+/// compares the committed request after acquiring its row. A changed request or
+/// host revision rejects this write. Commit the reboot time in this
+/// transaction before dispatching another DPU.
+pub async fn try_record_dpu_reprovision_restart(
+    txn: &mut Transaction<'_>,
+    host_id: &HostMachineId,
+    machine_id: &DpuMachineId,
+    expected: &ReprovisionRequest,
+    state_version: ConfigVersion,
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let query = "SELECT reprovisioning_requested FROM machines
+                 WHERE id = $1 AND reprovisioning_requested IS NOT NULL FOR NO KEY UPDATE";
+    let stored: Option<sqlx::types::Json<Option<ReprovisionRequest>>> = sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let Some(started_at) = expected.started_at else {
+        return Ok(ConditionalWrite::NotApplied(ControllerStateNotCurrent));
+    };
+    if stored.and_then(|request| request.0).as_ref() != Some(expected) {
+        return Ok(ConditionalWrite::NotApplied(ControllerStateNotCurrent));
+    }
+    // Host transitions also update this attached DPU. While its row is locked,
+    // a plain read suffices to rule out an already committed host transition.
+    let query = "UPDATE machines SET reprovisioning_requested =
+                     jsonb_set(reprovisioning_requested, '{accepted_restart}', $2)
+                 WHERE id = $1 AND EXISTS (SELECT 1 FROM machines WHERE id = $3
+                     AND controller_state_version = $4
+                     AND controller_state->>'state' IN ('ready', 'dpureprovision', 'failed'))";
+    let result = sqlx::query(query)
+        .bind(machine_id)
+        .bind(sqlx::types::Json(
+            model::machine::DpuReprovisionRestartAck {
+                host_id: *host_id,
+                started_at,
+                restart_requested_at: expected.restart_reprovision_requested_at,
+            },
+        ))
+        .bind(host_id)
+        .bind(state_version)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(if result.rows_affected() == 1 {
+        ConditionalWrite::Applied(())
+    } else {
+        ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+    })
+}
+
+/// Fence the reserved DPF transition after every participating DPU accepted its restart.
+/// Lock the host revision and its attached DPUs through the caller's state write.
+/// A busy dependency, changed attachment or changed request invalidates the pass.
+/// A captured idle DPU must still be idle. Each captured participant must have a
+/// committed acceptance for this host and its captured restart generation.
+/// Roll back on `NotApplied` to release any locks already held.
+pub async fn try_confirm_dpu_restarts(
+    txn: &mut Transaction<'_>,
+    host_id: &HostMachineId,
+    state_version: ConfigVersion,
+    dpu_snapshots: &[DpuMachine],
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let rejected = ConditionalWrite::NotApplied(ControllerStateNotCurrent);
+    if lock_controller_state(txn.as_mut(), host_id, state_version).await? == rejected {
+        return Ok(rejected);
+    }
+    let Some(attached) = try_lock_attached_dpu_state(txn.as_mut(), host_id).await? else {
+        return Ok(rejected);
+    };
+    let expected: HashMap<_, _> = dpu_snapshots
+        .iter()
+        .map(|dpu| (dpu.id, dpu.reprovision_requested.as_ref()))
+        .collect();
+    if attached.len() != expected.len() {
+        return Ok(rejected);
+    }
+    let query = "SELECT id, COALESCE(reprovisioning_requested, 'null'::jsonb)
+                 FROM machines WHERE id = ANY($1)";
+    let stored: Vec<(DpuMachineId, sqlx::types::Json<Option<ReprovisionRequest>>)> =
+        sqlx::query_as(query)
+            .bind(&attached)
+            .fetch_all(txn.as_mut())
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+    let mut topology_ids = vec![MachineId::from(*host_id)];
+    for (id, sqlx::types::Json(mut request)) in stored {
+        let Some(&captured) = expected.get(&id) else {
+            return Ok(rejected);
+        };
+        if let Some(current) = &mut request {
+            if !current.restart_accepted_for(*host_id) {
+                return Ok(rejected);
+            }
+            // The dispatch itself changed only the acceptance marker.
+            current.accepted_restart = captured.and_then(|request| request.accepted_restart);
+            topology_ids.push(id.into());
+        }
+        if request.as_ref() != captured {
+            return Ok(rejected);
+        }
+    }
+    // The transition asks discovery to refresh these topologies. Discovery
+    // can hold a topology row while waiting for an interface or machine row.
+    let query = "SELECT machine_id FROM machine_topologies WHERE machine_id = ANY($1)
+                 ORDER BY machine_id FOR NO KEY UPDATE NOWAIT";
+    match sqlx::query(query)
+        .bind(&topology_ids)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+    {
+        Ok(_) => Ok(ConditionalWrite::Applied(())),
+        Err(error) if error.is_lock_not_available() => Ok(rejected),
+        Err(error) => Err(error),
+    }
 }
 
 // Update reprovision start time to the current time
@@ -3407,7 +3528,7 @@ pub async fn restart_dpu_reprovisioning(
         restart_reprovision_requested_at: chrono::Utc::now(),
     };
     let query = r#"UPDATE machines
-                                SET reprovisioning_requested=reprovisioning_requested || $1
+                                SET reprovisioning_requested=(reprovisioning_requested - 'accepted_restart') || $1
                         WHERE id=ANY($2) RETURNING id"#;
 
     let _id = sqlx::query_as::<_, MachineId>(query)
@@ -4077,35 +4198,31 @@ pub async fn try_lock_nic_firmware_dependencies(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    // Freeze existing interfaces before choosing the DPU set, including BMC
-    // rows that could become data interfaces. New host references wait on the
-    // host lock. Discovery takes interfaces before machines, so never wait here.
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
-    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
-                 ORDER BY id FOR UPDATE SKIP LOCKED";
-    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    if locked_interfaces != expected_interfaces {
+    if try_lock_attached_dpu_state(txn, host_id).await?.is_none() {
         return Ok(false);
     }
+    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+}
 
-    for dpu_id in attached_dpu_ids(txn, host_id).await? {
+/// Freeze membership and acquire the history and row locks that the host
+/// transition will need. The caller holds the host's history and row locks.
+async fn try_lock_attached_dpu_state(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<Vec<DpuMachineId>>> {
+    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
+        return Ok(None);
+    }
+    let attached = attached_dpu_ids(txn, host_id).await?;
+    for &dpu_id in &attached {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.
         let history_locked = try_lock_machine_state_history(&mut *txn, &dpu_id.into()).await?;
         if !history_locked || !try_lock_by_id_for_update(&mut *txn, &dpu_id.into()).await? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+    Ok(Some(attached))
 }
 
 /// `prepare_nic_firmware_owner_release` checks that the original allocation is
@@ -9181,6 +9298,119 @@ mod test {
             assert_outcome(result.map_err(|error| error.to_string()), expect, scenario);
             txn.rollback().await.expect("roll back completion fixture");
         }
+    }
+
+    /// An operator restart invalidates both a saved BMC acceptance and a delayed
+    /// acknowledgment captured before that restart, even in the same Ready revision.
+    #[crate::sqlx_test]
+    async fn restarting_dpu_reprovision_invalidates_accepted_start(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{ConditionalWrite, ControllerStateNotCurrent};
+
+        let (host, dpu, _) = nic_firmware_failure_fixture(&pool, 93).await?;
+        let load_dpu = async |txn: &mut crate::Transaction<'_>| {
+            super::find_one(txn.as_mut(), &dpu, Default::default())
+                .await
+                .map(|dpu| dpu.expect("attached DPU exists"))
+        };
+        let load_request = async |txn: &mut crate::Transaction<'_>| {
+            load_dpu(txn)
+                .await
+                .map(|dpu| dpu.reprovision_requested.expect("DPU has a request"))
+        };
+        let mut txn = pool.txn_begin().await?;
+        super::update_state(txn.as_mut(), &host, &ManagedHostState::Ready).await?;
+        super::trigger_dpu_reprovisioning_request(&dpu, txn.as_mut(), "AdminCli", false).await?;
+        super::update_dpu_reprovision_start_time(&dpu, txn.as_mut()).await?;
+        let has_marker_key: bool = sqlx::query_scalar(
+            "SELECT reprovisioning_requested ? 'accepted_restart' FROM machines WHERE id = $1",
+        )
+        .bind(dpu)
+        .fetch_one(txn.as_mut())
+        .await?;
+        assert!(
+            !has_marker_key,
+            "unacknowledged requests keep the legacy JSON shape"
+        );
+        let captured = load_dpu(&mut txn).await?;
+        let before = captured.reprovision_requested.as_ref().unwrap();
+        let ready_version = super::find_one(txn.as_mut(), &host, Default::default())
+            .await?
+            .expect("captured host exists")
+            .state
+            .version;
+        let acknowledge = async |txn: &mut crate::Transaction<'_>,
+                                 request: &model::machine::ReprovisionRequest,
+                                 version| {
+            super::try_record_dpu_reprovision_restart(txn, &host, &dpu, request, version).await
+        };
+        assert_eq!(
+            acknowledge(&mut txn, before, ready_version.increment()).await?,
+            ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+        );
+        assert_eq!(
+            acknowledge(&mut txn, before, ready_version).await?,
+            ConditionalWrite::Applied(())
+        );
+        assert!(load_request(&mut txn).await?.restart_accepted_for(host));
+
+        txn.commit().await?;
+        let mut txn = pool.txn_begin().await?;
+        super::restart_dpu_reprovisioning(txn.as_mut(), &[&dpu], false).await?;
+        assert_eq!(
+            acknowledge(&mut txn, before, ready_version).await?,
+            ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+        );
+        let restarted = load_request(&mut txn).await?;
+        assert_eq!(restarted.accepted_restart, None);
+        assert_eq!(
+            acknowledge(&mut txn, &restarted, ready_version).await?,
+            ConditionalWrite::Applied(())
+        );
+        let accepted = load_request(&mut txn).await?;
+        assert!(accepted.restart_accepted_for(host));
+        let other_host = HostMachineId::try_from(machine_id(94, MachineType::Host))?;
+        assert!(!accepted.restart_accepted_for(other_host));
+        // A writer that updates only started_at preserves unknown JSON keys from the old attempt.
+        let mut later_start = accepted.clone();
+        later_start.started_at = accepted
+            .started_at
+            .map(|time| time + chrono::Duration::seconds(1));
+        assert!(!later_start.restart_accepted_for(host));
+        txn.commit().await?;
+
+        // Both generations received an acknowledgment on this Ready revision.
+        // Only the later request may confirm the transition after Restart commits.
+        let mut stale = pool.txn_begin().await?;
+        assert_eq!(
+            super::try_confirm_dpu_restarts(&mut stale, &host, ready_version, &[captured]).await?,
+            ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+        );
+        stale.rollback().await?;
+        let mut txn = pool.txn_begin().await?;
+        let fresh = load_dpu(&mut txn).await?;
+        assert_eq!(fresh.reprovision_requested.as_ref(), Some(&accepted));
+        assert_eq!(
+            super::try_confirm_dpu_restarts(&mut txn, &host, ready_version, &[fresh]).await?,
+            ConditionalWrite::Applied(())
+        );
+
+        // The older Restart writer merges just its timestamp and update flag into this JSON.
+        let legacy_restart = super::ReprovisionRequestRestart {
+            update_firmware: false,
+            restart_reprovision_requested_at: restarted.restart_reprovision_requested_at
+                + chrono::Duration::seconds(1),
+        };
+        sqlx::query("UPDATE machines SET reprovisioning_requested = reprovisioning_requested || $2 WHERE id=$1")
+            .bind(dpu)
+            .bind(sqlx::types::Json(legacy_restart))
+            .execute(txn.as_mut()).await?;
+        let legacy = load_request(&mut txn).await?;
+        assert_eq!(legacy.accepted_restart, accepted.accepted_restart);
+        assert!(!legacy.restart_accepted_for(host));
+        txn.rollback().await?;
+        Ok(())
     }
 
     /// An in-flight writer must be observed by the locking read before any request is cleared.

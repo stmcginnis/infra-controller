@@ -76,6 +76,7 @@ pub async fn trigger_reprovisioning_for_managed_host(
             initiator: initiator.to_string(),
             update_firmware: true,
             started_at: None,
+            accepted_restart: None,
             user_approval_received: false,
             restart_reprovision_requested_at: reprovision_time,
         };

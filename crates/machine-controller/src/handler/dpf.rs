@@ -1367,6 +1367,7 @@ mod tests {
                 initiator: "test".to_string(),
                 update_firmware: false,
                 started_at: Some(chrono::DateTime::UNIX_EPOCH),
+                accepted_restart: None,
                 user_approval_received: false,
                 restart_reprovision_requested_at: chrono::DateTime::UNIX_EPOCH,
             });

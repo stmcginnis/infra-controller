@@ -733,6 +733,91 @@ async fn discover_host_with_selected_firmware(pool: sqlx::PgPool) {
     assert_eq!(qualified.cards[0].firmware.version, firmware.version);
 }
 
+/// After a DPF claim, discovery must preserve the link to a started DPU while
+/// the host is still Ready so a retry can find that DPU.
+#[crate::sqlx_test]
+async fn reserved_dpf_restart_preserves_its_interface_association(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use model::dpu_machine_update::DpuMachineUpdate;
+    use model::machine_interface::InterfaceType;
+
+    use crate::tests::common::api_fixtures::create_managed_host_multi_dpu;
+
+    let env = environment(pool).await;
+    let host = create_managed_host_multi_dpu(&env, 2).await;
+    let original = host.dpu().id;
+    let replacement = host.dpu_n(1).id;
+    let snapshot = machine(&env, *host.id).await;
+    assert_eq!(snapshot.current_state(), &ManagedHostState::Ready);
+    let interface = snapshot
+        .status
+        .interfaces
+        .iter()
+        .find(|i| {
+            i.interface_type == InterfaceType::Data && i.attached_dpu_machine_id == Some(original)
+        })
+        .unwrap()
+        .id;
+
+    // Only the original DPU is outdated. The other DPU stays idle so checking
+    // the replacement's request in place of the original's would allow the rebind.
+    let mut claim = env.db_txn().await;
+    db::machine::mark_machine_ingestion_done_with_dpf(claim.as_mut(), &host.id.into()).await?;
+    let outdated = DpuMachineUpdate {
+        host_machine_id: *host.id,
+        dpu_machine_id: original,
+        firmware_version: "old-bfb".into(),
+        dpf_managed: true,
+    };
+    assert!(
+        db::dpu_machine_update::trigger_reprovisioning_for_managed_host(
+            claim.as_mut(),
+            &[outdated]
+        )
+        .await?
+    );
+    db::machine::update_dpu_reprovision_start_time(&original, claim.as_mut()).await?;
+    db::nic_firmware::baseline::update(&mut claim, *host.id, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        });
+    })
+    .await?;
+    claim.commit().await?;
+
+    let associate = async |txn: &mut db::Transaction<'_>, dpu: MachineId| {
+        db::machine_interface::associate_interface_with_dpu_machine(&interface, &dpu, txn).await
+    };
+    let installed = || db::machine_interface::find_one(&env.pool, interface);
+    let mut discovery = env.db_txn().await;
+    assert_eq!(associate(&mut discovery, original.into()).await?, interface);
+    let rejected = associate(&mut discovery, replacement.into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rejected, db::DatabaseError::FailedPrecondition(message) if message.contains("NIC firmware"))
+    );
+    discovery.commit().await?;
+    assert_eq!(installed().await?.attached_dpu_machine_id, Some(original));
+
+    // The NIC window can continue after DPU work retires. The host's next
+    // discovery may then replace the link without waiting for the NIC flash.
+    let mut complete = env.db_txn().await;
+    db::machine::clear_dpu_reprovisioning_request(complete.as_mut(), &original, false).await?;
+    complete.commit().await?;
+    let mut discovery = env.db_txn().await;
+    associate(&mut discovery, replacement.into()).await?;
+    discovery.commit().await?;
+    assert_eq!(
+        installed().await?.attached_dpu_machine_id,
+        Some(replacement)
+    );
+    Ok(())
+}
+
 /// An update slot is needed only for a flash. Confirmed absence and a selected
 /// NIC already running the requested version can both finish at zero capacity.
 #[crate::sqlx_test]
@@ -1051,10 +1136,10 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
 /// hardware cannot use it, through the public host-state response as well as storage.
 #[crate::sqlx_test]
 async fn initial_preparation_exposes_incompatible_selection(pool: sqlx::PgPool) {
-    let (env, [id, _]) = initial_nic_update_candidates::<2>(pool).await;
+    let (env, [id]) = initial_nic_update_candidates::<1>(pool).await;
     let card = fixtures::target();
-    let before = machine(&env, id).await;
     let mut txn = env.db_txn().await;
+    let before = machine(&env, id).await;
     db::nic_firmware::set_machine_config(
         txn.as_mut(),
         &id,
@@ -1111,6 +1196,82 @@ async fn initial_preparation_exposes_incompatible_selection(pool: sqlx::PgPool) 
         waiting.controller_state_outcome.map(Into::into)
     );
     assert_eq!(public.state, waiting.state.value.to_string());
+}
+
+/// A blocked combined check can release its slot while preserving historical
+/// writes. A new write in that window keeps its card due before allocation.
+#[crate::sqlx_test]
+async fn combined_check_releases_only_without_a_current_write(pool: sqlx::PgPool) {
+    let (env, [historical, current]) = initial_nic_update_candidates::<2>(pool).await;
+    let card = fixtures::target();
+    let mut txn = env.db_txn().await;
+    for id in [historical, current] {
+        db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+            .await
+            .unwrap();
+        let before = machine(&env, id).await;
+        db::nic_firmware::set_machine_config(
+            txn.as_mut(),
+            &id,
+            Some(&card.resolution.profile_id),
+            None,
+            before.version,
+        )
+        .await
+        .unwrap();
+        db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            baseline
+                .cards
+                .push(fixtures::verified_card("another-card", "ConnectX-7"));
+            // Both hosts retain this older write from before their DPU maintenance.
+            baseline.record_cx7_write();
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+            baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                cards: Vec::new(),
+                submitted: Vec::new(),
+            });
+            if id == current {
+                // The same legacy writer now enrolls an obligation in this window.
+                baseline.record_cx7_write();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+    let writes = saved_baseline(&env, historical).await.writes;
+    assert_eq!(writes.len(), 1);
+    let owed = saved_baseline(&env, current).await;
+    assert!(matches!(&owed.initial_preparation,
+        Some(InitialNicFirmwareStage::Requalifying { cards, .. }) if cards.as_slice() == std::slice::from_ref(&writes[0].identity)));
+    for id in [historical, current] {
+        // Fresh post-DPU inventory identifies a replacement the profile cannot update.
+        let replacement = pb::MlxDeviceInfo {
+            part_number: "incompatible-replacement".into(),
+            ..device(&card)
+        };
+        let devices = inventory_with_attached_dpu(&env, id, replacement).await;
+        inventory(&env, id, devices).await;
+    }
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+
+    let pending = saved_baseline(&env, historical).await;
+    assert_eq!(pending.writes, writes);
+    assert!(pending.initial_preparation.is_none());
+    assert!(matches!(pending.idle_update,
+        Some(NicFirmwareIdleUpdate::Pending { preparation, scout: None })
+            if preparation.diagnostic.as_deref().is_some_and(|reason| reason.contains("does not support this part number/PSID"))));
+    assert_eq!(
+        machine(&env, historical).await.state.value,
+        ManagedHostState::Ready
+    );
+
+    // The other host's new obligation is still visible after the same rejection.
+    assert_eq!(saved_baseline(&env, current).await, owed);
+    assert!(matches!(machine(&env, current).await.state.value,
+        ManagedHostState::HostInit { machine_state: MachineState::CheckingNicFirmware { preparation } }
+            if preparation.diagnostic.as_deref().is_some_and(|reason| reason.contains("does not support this part number/PSID"))));
 }
 
 /// Initial admission freezes a locked card's confirmed key version and MAC.
@@ -1234,7 +1395,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
     let mut dpf = MockDpfOperations::new();
     let attempts = calls.clone();
     dpf.expect_force_delete_host()
-        .times(8)
+        .times(10)
         .returning(move |_, _| {
             // Each host commits retirement before external cleanup fails once.
             if attempts.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
@@ -1246,7 +1407,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             }
         });
     dpf.expect_delete_host_bmc_credential_secrets()
-        .times(4)
+        .times(5)
         .returning(|_, _| Ok(true));
     let mut config = get_config();
     config.ewethers_config = None;
@@ -1309,6 +1470,16 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Some(ManagedHostState::Ready),
             None,
         ),
+        // The DPU claim can commit before the Ready handler advances. The empty
+        // NIC stage must not make a write from before the claim block retirement.
+        (
+            "combined claim before NIC admission",
+            Some(ManagedHostState::Ready),
+            Some(InitialNicFirmwareStage::Requalifying {
+                cards: Vec::new(),
+                submitted: Vec::new(),
+            }),
+        ),
     ] {
         let host = create_managed_host(&env).await;
         let id = *host.id;
@@ -1327,10 +1498,11 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             state,
             ManagedHostState::Failed { .. } | ManagedHostState::NicFirmwareUpdating { .. }
         );
+        let combined_claim = matches!(state, ManagedHostState::Ready) && stage.is_some();
         // Keep the maintenance case initial-only: retirement must not require
         // an idle reservation to clear an already-completed NIC check.
         let idle_update = match state {
-            ManagedHostState::Ready => Some(NicFirmwareIdleUpdate::Pending {
+            ManagedHostState::Ready if !combined_claim => Some(NicFirmwareIdleUpdate::Pending {
                 preparation: NicFirmwarePreparation {
                     requested_at: Utc::now(),
                     retry_inventory_after: None,
@@ -1352,10 +1524,23 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Utc::now(),
         );
         let mut txn = env.db_txn().await;
+        if combined_claim {
+            db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+                .await
+                .unwrap();
+        }
         db::machine::update_state(&mut txn, &id, &state)
             .await
             .unwrap();
         db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            if combined_claim {
+                baseline.record_submission(
+                    "earlier-operation",
+                    &NicFirmwareCardSelector::Guid("0011223344556677".into()),
+                    &card.resolution.entry.firmware,
+                    &[],
+                );
+            }
             baseline.initial_preparation = stage;
             baseline.idle_update = idle_update;
             baseline.cards.push(approved.clone());
@@ -1482,6 +1667,12 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             );
             txn.commit().await.unwrap();
         }
+        let previous_writes = saved_baseline(&env, id).await.writes;
+        assert_eq!(
+            previous_writes.len(),
+            usize::from(combined_claim),
+            "{scenario}"
+        );
         let error = env
             .api
             .admin_force_delete_machine(request())
@@ -1500,7 +1691,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
         assert_eq!(retired.initial_preparation, None, "{scenario}");
         assert_eq!(retired.idle_update, None, "{scenario}");
         assert_eq!(retired.cards, vec![approved.clone()], "{scenario}");
-        assert!(retired.writes.is_empty(), "{scenario}");
+        assert_eq!(retired.writes, previous_writes, "{scenario}");
         assert!(
             !db::nic_firmware::idle::in_progress(&env.pool)
                 .await
@@ -1525,7 +1716,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             "{scenario}"
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
 }
 
 /// Finish the initial check before these tests install a NIC policy. The
@@ -1586,10 +1777,11 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
     config.ewethers_config = None;
     config.firmware_global.nic_firmware_updates_enabled = true;
     config.firmware_global.nic_firmware_delivery_mode = FirmwareDeliveryMode::Direct;
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let mut env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
     let committed = create_ready_host_with_initial_nic_checks(&env).await;
     let replaced = create_ready_host_with_initial_nic_checks(&env).await;
     let attached_dpu = create_ready_host_with_initial_nic_checks(&env).await;
+    let reserved = create_ready_host_with_initial_nic_checks(&env).await;
     let card = fixtures::target();
     let mut txn = env.db_txn().await;
     db::nic_firmware::create(
@@ -1616,13 +1808,22 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
 
     // Host retries have a direct transition; attached DPU retries continue into
     // the NIC checker. Both must preserve fresh inventory across their queued writes.
+    let reserved_id = *reserved.id;
     for (scenario, host, replace_state, reboot_dpu) in [
         ("committed host retry", committed, false, false),
         // A competing state writer must not erase the post-send freshness requirement.
         ("state replaced after host send", replaced, true, false),
         ("attached DPU retry", attached_dpu, false, true),
+        // A site can disable new writes while an unsubmitted combined window
+        // still owes fresh inventory after its attached DPU retries a reboot.
+        ("disabled combined DPU retry", reserved, false, true),
     ] {
         let id = *host.id;
+        if id == reserved_id {
+            let mut config = (*env.config).clone();
+            config.firmware_global.nic_firmware_updates_enabled = false;
+            env = env.restart_with_config(config).await;
+        }
         let rebooting_id: MachineId = if reboot_dpu {
             host.dpu().id.into()
         } else {
@@ -1683,8 +1884,21 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
         )
         .await
         .unwrap();
+        if id == reserved_id {
+            db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+                .await
+                .unwrap();
+        }
         db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
-            baseline.initial_preparation = Some(InitialNicFirmwareStage::Discovery);
+            baseline.initial_preparation = Some(if id == reserved_id {
+                baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+                InitialNicFirmwareStage::Requalifying {
+                    cards: Vec::new(),
+                    submitted: Vec::new(),
+                }
+            } else {
+                InitialNicFirmwareStage::Discovery
+            });
         })
         .await
         .unwrap();
@@ -1840,6 +2054,9 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
             panic!("the collection from before the retry must not permit Ready")
         };
         assert_eq!(preparation.retry_inventory_after, Some(cutoff));
+        if id == reserved_id {
+            assert!(saved_baseline(&env, id).await.is_unsubmitted_idle_check());
+        }
         let fresh_at = inventory(&env, id, reported).await;
         assert!(fresh_at > cutoff);
         env.run_machine_state_controller_iteration_until_state_matches(
@@ -1850,9 +2067,13 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
         .await;
         let baseline = saved_baseline(&env, id).await;
         assert_eq!(baseline.initial_preparation, None);
-        assert_eq!(baseline.cards.len(), 1);
-        assert_eq!(baseline.cards[0].firmware, card.resolution.entry.firmware);
-        assert_eq!(baseline.cards[0].observed_at, fresh_at);
+        if id == reserved_id {
+            assert!(baseline.idle_update.is_none() && baseline.cards.is_empty());
+        } else {
+            assert_eq!(baseline.cards.len(), 1);
+            assert_eq!(baseline.cards[0].firmware, card.resolution.entry.firmware);
+            assert_eq!(baseline.cards[0].observed_at, fresh_at);
+        }
         assert_eq!(
             env.redfish_sim
                 .actions_since(&effects)
@@ -2840,12 +3061,207 @@ async fn idle_continuations_share_the_manager_pass_at_zero_capacity(pool: sqlx::
     assert_eq!(saved_baseline(&env, peer).await, peer_baseline);
 }
 
+/// A combined window rechecks the physical Scout under the admission lock,
+/// including when another Core replica handed out the last lockdown query.
+#[crate::sqlx_test]
+async fn combined_nic_admission_requires_current_site_cache_support(pool: sqlx::PgPool) {
+    use model::machine::nic_firmware::idle::IdleFirmwareScout;
+    use sqlx::types::Json;
+
+    let (direct, [capable, downgraded, unsubmitted, standalone]) =
+        initial_nic_update_candidates::<4>(pool).await;
+    let card = fixtures::target();
+    // Recollect on one host so its lockdown reply is still in flight when the
+    // controller first waits for a transport advertisement. The peer already answered.
+    let devices = stored_inventory(&direct.pool, downgraded)
+        .await
+        .unwrap()
+        .devices
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    inventory(&direct, downgraded, devices).await;
+    direct
+        .run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let in_flight = lockdown_action(&direct, downgraded).await;
+    let mut txn = direct.db_txn().await;
+    for id in [capable, downgraded, unsubmitted, standalone] {
+        // All hosts use DPF. Only the final host has already enrolled a NIC
+        // through standalone maintenance before this SiteCache admission.
+        db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+            .await
+            .unwrap();
+        db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+            let cards = if id == standalone {
+                vec![card.selector.clone()]
+            } else {
+                Vec::new()
+            };
+            baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                submitted: cards.clone(),
+                cards,
+            });
+        })
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+    let mut config = (*direct.config).clone();
+    config.firmware_global.nic_firmware_delivery_mode = FirmwareDeliveryMode::SiteCache;
+    let cache = direct.restart_with_config(config).await;
+    let manager = super::idle_preparation::manager(&cache);
+    cache
+        .run_machine_state_controller_iteration_without_requeue()
+        .await;
+    publish(
+        &cache,
+        downgraded,
+        lockdown_observation(&in_flight, &card, status(&card, false)),
+    )
+    .await;
+    // Standalone follow-up admissions keep their original handout-time
+    // capability check. An ordinary poll must not save a combined-window sample.
+    assert_eq!(action(&cache, standalone).await, fac::Action::noop());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT nic_firmware_scout IS NULL FROM machines WHERE id=$1"
+        )
+        .bind(standalone)
+        .fetch_one(&cache.pool)
+        .await
+        .unwrap()
+    );
+    manager.run_single_iteration().await.unwrap();
+    assert_eq!(
+        operation(&cache, standalone).await.delivery_mode,
+        FirmwareDeliveryMode::SiteCache
+    );
+    for id in [capable, downgraded] {
+        assert!(matches!(machine(&cache, id).await.current_state(),
+            ManagedHostState::HostInit { machine_state: MachineState::CheckingNicFirmware { preparation } }
+            if preparation.targets.iter().any(|target| target.lockdown.is_some())));
+        assert_eq!(
+            action_with_site_cache_support(&cache, id, true).await,
+            fac::Action::noop()
+        );
+    }
+
+    // A foreign Scout's poll reaches the reserved host's contact write before
+    // identity rejection. Both the heartbeat and the positive sample must survive.
+    let contact = || {
+        sqlx::query_as::<_, (chrono::DateTime<Utc>, Json<IdleFirmwareScout>)>(
+            "SELECT last_scout_contact_time, nic_firmware_scout FROM machines WHERE id=$1",
+        )
+        .bind(capable)
+        .fetch_one(&cache.pool)
+    };
+    let (heartbeat, sample) = contact().await.unwrap();
+    assert_eq!(sample.last_seen, heartbeat);
+    assert!(sample.site_cache_supported);
+    let foreign = authenticated(
+        ForgeAgentControlRequest {
+            machine_id: Some(capable.into()),
+            nic_firmware_site_cache_supported: false,
+        },
+        downgraded.into(),
+    );
+    assert_eq!(
+        cache
+            .api
+            .forge_agent_control(foreign)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(contact().await.unwrap(), (heartbeat, sample));
+
+    // A Direct replica must still withdraw the old capable sample when a
+    // replacement Scout polls after preflight and before SiteCache admission.
+    assert_eq!(action(&direct, downgraded).await, fac::Action::noop());
+    // A pre-upgrade Core can update the heartbeat alone. It cannot renew an
+    // earlier physical Scout's positive advertisement on the other host.
+    let mut legacy = cache.db_txn().await;
+    db::machine::update_scout_contact_time(&capable.into(), legacy.as_mut())
+        .await
+        .unwrap();
+    legacy.commit().await.unwrap();
+    manager.run_single_iteration().await.unwrap();
+    assert!(matches!(
+        machine(&cache, capable).await.current_state(),
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { .. }
+        }
+    ));
+    assert_eq!(
+        action_with_site_cache_support(&cache, capable, true).await,
+        fac::Action::noop()
+    );
+    manager.run_single_iteration().await.unwrap();
+    assert_eq!(
+        operation(&cache, capable).await.delivery_mode,
+        FirmwareDeliveryMode::SiteCache
+    );
+    assert_eq!(
+        saved_baseline(&cache, downgraded).await.idle_update,
+        Some(NicFirmwareIdleUpdate::Started)
+    );
+    assert!(matches!(
+        machine(&cache, downgraded).await.current_state(),
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { .. }
+        }
+    ));
+
+    cache
+        .run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(
+        machine(&cache, downgraded).await.current_state(),
+        &ManagedHostState::Ready
+    );
+    assert!(
+        matches!(saved_baseline(&cache, downgraded).await.idle_update,
+        Some(NicFirmwareIdleUpdate::Pending { preparation, .. })
+        if preparation.diagnostic.as_deref().is_some_and(|reason| reason.contains("does not support NIC firmware SiteCache")))
+    );
+
+    // A restart can lower the timeout after the reservation. Even a physical
+    // Scout polling the new Core cannot make a zero-duration sample usable.
+    let mut config = (*cache.config).clone();
+    config.machine_state_controller.scout_reporting_timeout = chrono::Duration::zero();
+    let zero = cache.restart_with_config(config).await;
+    assert_eq!(
+        action_with_site_cache_support(&zero, unsubmitted, true).await,
+        fac::Action::noop()
+    );
+    super::idle_preparation::manager(&zero)
+        .run_single_iteration()
+        .await
+        .unwrap();
+    zero.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let reason = Some("SiteCache admission requires a positive Scout reporting timeout");
+    assert_eq!(
+        machine(&zero, unsubmitted).await.current_state(),
+        &ManagedHostState::Ready
+    );
+    let released = saved_baseline(&zero, unsubmitted).await;
+    assert!(released.initial_preparation.is_none());
+    assert!(
+        matches!(released.idle_update, Some(NicFirmwareIdleUpdate::Pending { preparation, .. })
+        if preparation.diagnostic.as_deref() == reason)
+    );
+}
+
 /// Build eligible hosts through the real preflight and Scout report handlers.
 ///
 /// # Arguments
 /// * `pool` - Isolated database shared by the manager and its contention fixture.
 /// * `N` - Candidate count, also used as the fixture's initial update limit.
-async fn initial_nic_update_candidates<const N: usize>(
+pub(super) async fn initial_nic_update_candidates<const N: usize>(
     pool: sqlx::PgPool,
 ) -> (TestEnv, [HostMachineId; N]) {
     let card = fixtures::target();

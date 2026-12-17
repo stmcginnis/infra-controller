@@ -3160,10 +3160,39 @@ pub struct ReprovisionRequest {
     pub update_firmware: bool,
     #[serde(default)]
     pub started_at: Option<DateTime<Utc>>,
+    /// BMC acceptance recorded during a combined DPU and NIC update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_restart: Option<DpuReprovisionRestartAck>,
     #[serde(default)]
     pub user_approval_received: bool,
     #[serde(default)]
     pub restart_reprovision_requested_at: DateTime<Utc>,
+}
+
+/// Identifies the combined update restart accepted by this DPU's BMC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpuReprovisionRestartAck {
+    /// Host whose combined maintenance window dispatched the restart.
+    pub host_id: HostMachineId,
+    /// Start of the DPU reprovision attempt that dispatched the restart.
+    pub started_at: DateTime<Utc>,
+    /// Value of `restart_reprovision_requested_at` when the BMC accepted the command.
+    pub restart_requested_at: DateTime<Utc>,
+}
+
+impl ReprovisionRequest {
+    /// Whether this host's BMC command was accepted for the current start and restart request.
+    /// An unrelated host transition can advance its revision while this request remains active.
+    pub fn restart_accepted_for(&self, host_id: HostMachineId) -> bool {
+        self.started_at.is_some_and(|started_at| {
+            self.accepted_restart
+                == Some(DpuReprovisionRestartAck {
+                    host_id,
+                    started_at,
+                    restart_requested_at: self.restart_reprovision_requested_at,
+                })
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -5174,6 +5203,7 @@ mod tests {
                     initiator: "test".to_string(),
                     update_firmware: false,
                     started_at,
+                    accepted_restart: None,
                     user_approval_received: false,
                     restart_reprovision_requested_at: DateTime::<Utc>::UNIX_EPOCH,
                 });
@@ -5501,6 +5531,7 @@ mod tests {
                         initiator: "test".to_string(),
                         update_firmware: false,
                         started_at: None,
+                        accepted_restart: None,
                         user_approval_received: false,
                         restart_reprovision_requested_at: DateTime::<Utc>::UNIX_EPOCH,
                     });

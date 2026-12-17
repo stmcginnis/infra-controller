@@ -255,7 +255,28 @@ async fn try_start(
     let mut preparation = match &host.state.value {
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
-        } => preparation.clone(),
+        } => {
+            // A power hold or credential request can arrive during DPF reprovision.
+            // Recheck under the admission locks before freezing NIC work.
+            if host.config.dpf.used_for_ingestion
+                && db::nic_firmware::baseline::find(&mut *txn, id)
+                    .await?
+                    .is_some_and(|baseline| baseline.is_unsubmitted_idle_check())
+                && !matches!(
+                    initial::check_combined_hardware(
+                        txn,
+                        id,
+                        config.power_manager_options.enabled,
+                        config.dpf.enabled,
+                    )
+                    .await?,
+                    initial::CombinedHardwareCheck::Eligible
+                )
+            {
+                return Ok(false);
+            }
+            preparation.clone()
+        }
         ManagedHostState::Ready => {
             // Power policy has its own row. Retain its current value through
             // reservation, just as the host lock protects allocation ownership.
@@ -327,6 +348,7 @@ async fn try_start(
         &host,
         &mut preparation,
         firmware.nic_firmware_delivery_mode,
+        config.machine_state_controller.scout_reporting_timeout,
         |selected, targets| {
             firmware.initial_nic_firmware_options(
                 &host,

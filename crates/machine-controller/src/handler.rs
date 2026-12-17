@@ -124,7 +124,9 @@ use version_compare::Cmp;
 
 use crate::boot_interface::{BootInterfaceResolution, resolve_boot_interface};
 use crate::config::{FirmwareGlobal, MachineValidationConfig, TimePeriod};
-use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServices};
+use crate::context::{
+    MachineStateHandlerContextObjects, MachineStateHandlerServices, MutationRetries,
+};
 use crate::dpf::DpfOperations;
 use crate::handler::firmware_artifact::ResolvedFirmwareArtifactSource;
 use crate::health_report::{
@@ -262,6 +264,8 @@ pub struct ReachabilityParams {
 #[derive(Clone, Debug)]
 pub struct HostHandlerParams {
     pub attestation_enabled: bool,
+    /// Whether Ready manages power for this host, including during combined NIC qualification.
+    pub power_management_enabled: bool,
     pub reachability_params: ReachabilityParams,
     pub machine_validation_config: MachineValidationConfig,
     pub bom_validation: BomValidationConfig,
@@ -531,6 +535,7 @@ impl MachineStateHandler {
             host_handler: HostMachineStateHandler::new(
                 HostHandlerParams {
                     attestation_enabled: builder.attestation_enabled,
+                    power_management_enabled: builder.power_options_config.enabled,
                     reachability_params: builder.reachability_params,
                     machine_validation_config: builder.machine_validation_config,
                     bom_validation: builder.bom_validation,
@@ -778,32 +783,77 @@ impl MachineStateHandler {
         Ok(StateHandlerOutcome::wait(reason).with_txn(txn))
     }
 
-    /// Commits the start before hardware work, so Clear cannot cancel the
-    /// request and allocation cannot claim the host during the attempt.
-    /// Returns `None` on DPU lock contention, changed request/host identity or
-    /// routing, or higher-priority work that must precede a new claim.
+    /// Reserve any eligible NIC work in the same commit as the managed DPF start.
+    /// A retry resumes the original reservation after the site setting changes.
+    /// A changed snapshot or lock conflict leaves the request for another iteration.
+    /// Returns the snapshot used for the committed claim and whether it reserved NIC work.
     async fn claim_ready_dpf_reprovision(
         &self,
         state: &ManagedHostStateSnapshot,
         reprov_state: &ReprovisionState,
         ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
-    ) -> Result<Option<ManagedHostStateSnapshot>, StateHandlerError> {
+    ) -> Result<Option<(ManagedHostStateSnapshot, bool)>, StateHandlerError> {
         let mut txn = ctx
             .services
             .db_pool
             .txn_begin()
             .await
             .map_err(StateHandlerError::from_transaction)?;
+        let claim = self
+            .prepare_dpf_reprovision_claim(state, reprov_state, &ctx.services.site_config, &mut txn)
+            .await?;
+        if claim.is_some() {
+            txn.commit().await
+        } else {
+            txn.rollback().await
+        }
+        .map_err(StateHandlerError::from_transaction)?;
+        Ok(claim)
+    }
+
+    /// Recheck the snapshot and stage DPU start times and any NIC reservation.
+    /// The caller rolls back if the required locks or eligibility changed.
+    async fn prepare_dpf_reprovision_claim(
+        &self,
+        state: &ManagedHostStateSnapshot,
+        reprov_state: &ReprovisionState,
+        site: &crate::config::MachineStateHandlerSiteConfig,
+        txn: &mut db::Transaction<'_>,
+    ) -> Result<Option<(ManagedHostStateSnapshot, bool)>, StateHandlerError> {
         if !Self::lock_dpu_reprovision_requests(state, txn.as_mut()).await? {
-            txn.rollback()
-                .await
-                .map_err(StateHandlerError::from_transaction)?;
+            return Ok(None);
+        }
+        // The DPU timestamps and NIC reservation commit together. Only an
+        // already-started request needs to look up a prior claim before retry.
+        let has_started_request = dpu_reprovision_has_started(state);
+        let saved_reservation = has_started_request
+            && nic_firmware::idle::has_started_reservation(&mut *txn, state.host_snapshot.id)
+                .await?;
+        // A committed DPU-only start stays DPU-only on retry.
+        let lock_nic_inputs = !has_started_request
+            && nic_firmware::idle::can_assess_dpf_nics(&state.host_snapshot, site);
+        // The host lock fences new interface references. Discovery can rebind
+        // an existing interface without updating the host row, so lock those
+        // interfaces before reloading the topology that the claim protects.
+        if (lock_nic_inputs || saved_reservation)
+            && db::machine::try_lock_host_interfaces(txn.as_mut(), &state.host_snapshot.id).await?
+                != db::machine::InterfaceAdmission::Acquired
+        {
+            return Ok(None);
+        }
+        // The snapshot joins machine_skus, even when no NIC policy is needed.
+        // With machine rows held, a queued SKU replacement must never be waited on.
+        if !db::sku::try_lock_for_machine_snapshot(txn).await?
+            || (lock_nic_inputs
+                && self.power_options_config.enabled
+                && !db::power_options::try_lock_for_read(&state.host_snapshot.id, txn).await?)
+        {
             return Ok(None);
         }
         let Some(mut current) = db::managed_host::load_snapshot(
             txn.as_mut(),
             &state.host_snapshot.id.into(),
-            LoadSnapshotOptions::default().with_host_health(ctx.services.site_config.host_health),
+            LoadSnapshotOptions::default().with_host_health(site.host_health),
         )
         .await?
         else {
@@ -833,7 +883,7 @@ impl MachineStateHandler {
             || ReprovisionState::next_substate_based_on_bfb_support(
                 self.enable_secure_boot,
                 &current,
-                ctx.services.site_config.dpf_enabled,
+                site.dpf_enabled,
             ) != *reprov_state
         {
             return Ok(None);
@@ -846,6 +896,10 @@ impl MachineStateHandler {
         });
         if has_unstarted_request
             && (current.host_snapshot.decommission_requested
+                || current
+                    .host_snapshot
+                    .force_delete_requires_admin_ack
+                    .is_some()
                 || current
                     .host_snapshot
                     .machine_maintenance_requested
@@ -861,6 +915,29 @@ impl MachineStateHandler {
             return Ok(None);
         }
 
+        let assess_nic = !has_started_request
+            && nic_firmware::idle::can_assess_dpf_nics(&current.host_snapshot, site);
+        // Inventory or DMI can arrive without changing the Ready revision. Retry
+        // with the NIC locks if the observed snapshot did not call for them.
+        if assess_nic && !lock_nic_inputs {
+            return Ok(None);
+        }
+        let nic_reserved = if assess_nic {
+            match nic_firmware::idle::reserve_after_dpu(
+                txn,
+                &current,
+                site,
+                self.power_options_config.enabled,
+            )
+            .await
+            {
+                Ok(reserved) => reserved,
+                Err(error) if error.is_lock_not_available() => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            saved_reservation
+        };
         let started_at = Utc::now();
         for dpu in &mut current.dpu_snapshots {
             if let Some(request) = &mut dpu.reprovision_requested
@@ -873,6 +950,7 @@ impl MachineStateHandler {
                 )
                 .await?;
                 request.started_at = Some(started_at);
+                request.accepted_restart = None;
             }
         }
         db::machine::insert_health_report(
@@ -883,10 +961,7 @@ impl MachineStateHandler {
             false,
         )
         .await?;
-        txn.commit()
-            .await
-            .map_err(StateHandlerError::from_transaction)?;
-        Ok(Some(current))
+        Ok(Some((current, nic_reserved)))
     }
 
     async fn clear_scout_timeout_alert(
@@ -1100,8 +1175,47 @@ impl MachineStateHandler {
             ) || !mh_snapshot.managed_host_network_config_version_synced()
         });
 
+        let restart_reprov = can_restart_reprovision(
+            &mh_snapshot.dpu_snapshots,
+            mh_snapshot.host_snapshot.state.version,
+        );
+        // A partial batch owns its accepted resets until it commits the DPF transition.
+        // Restart can supersede the batch in the same host revision.
+        let reserved_dispatch = matches!(mh_state, ManagedHostState::Ready)
+            || (restart_reprov
+                && (matches!(mh_state, ManagedHostState::DPUReprovision { .. })
+                    || is_reprovision_restartable_failure(&mh_state, host_machine_id)));
+        let reserved_restart = mh_snapshot.host_snapshot.config.dpf.used_for_ingestion
+            && (reserved_dispatch
+                || (matches!(mh_state, ManagedHostState::DPUReprovision { .. })
+                    && mh_snapshot.dpu_snapshots.iter().any(|dpu| {
+                        dpu.status
+                            .last_reboot_requested
+                            .is_some_and(|r| r.restart_verified == Some(false))
+                    })))
+            && dpu_reprovision_has_started(mh_snapshot)
+            && nic_firmware::idle::has_started_reservation(&ctx.services.db_pool, *host_machine_id)
+                .await?;
+        if reserved_restart
+            && !managed_host_reset_needed(mh_snapshot)
+            && !matches!(
+                ReprovisionState::next_substate_based_on_bfb_support(
+                    self.enable_secure_boot,
+                    mh_snapshot,
+                    ctx.services.site_config.dpf_enabled,
+                ),
+                ReprovisionState::DpfStates { .. }
+            )
+        {
+            return Ok(StateHandlerOutcome::wait(
+                "waiting for DPF reprovisioning to resume reserved NIC maintenance".into(),
+            ));
+        }
+
         if !defer_restart_verification
-            && let Some(restart_transition) = handle_restart_verification(mh_snapshot, ctx).await?
+            && let Some(restart_transition) =
+                handle_restart_verification(mh_snapshot, ctx, reserved_restart, reserved_dispatch)
+                    .await?
         {
             return Ok(restart_transition);
         }
@@ -1121,6 +1235,15 @@ impl MachineStateHandler {
             )
             .await?
             .check_applied()?;
+            // Re-ingestion checks the new host inventory under its own policy.
+            // Release the idle slot here only if the NIC window has no work to recover.
+            db::nic_firmware::baseline::update(&mut txn, *host_machine_id, |baseline| {
+                if baseline.is_unsubmitted_idle_check() {
+                    baseline.idle_update = None;
+                    baseline.initial_preparation = None;
+                }
+            })
+            .await?;
 
             tracing::info!(
                 host_machine_id = %mh_snapshot.host_snapshot.id,
@@ -1134,19 +1257,18 @@ impl MachineStateHandler {
             .with_txn(txn));
         }
 
-        if dpu_reprovisioning_needed(&mh_snapshot.dpu_snapshots) {
-            // Reprovision is started and user requested for restart of reprovision.
-            let restart_reprov = can_restart_reprovision(
-                &mh_snapshot.dpu_snapshots,
-                mh_snapshot.host_snapshot.state.version,
-            );
-            if restart_reprov
-                && let Some(next_state) = self
-                    .start_dpu_reprovision(&mh_state, mh_snapshot, ctx, host_machine_id)
-                    .await?
-            {
-                return Ok(StateHandlerOutcome::transition(next_state));
-            }
+        if restart_reprov
+            && let Some(outcome) = self
+                .start_dpu_reprovision(
+                    &mh_state,
+                    mh_snapshot,
+                    ctx,
+                    host_machine_id,
+                    reserved_restart,
+                )
+                .await?
+        {
+            return Ok(outcome);
         }
 
         // Don't update failed state failure cause everytime. Record first failure cause only,
@@ -1544,10 +1666,12 @@ impl MachineStateHandler {
                         mh_snapshot,
                         ctx.services.site_config.dpf_enabled,
                     );
-                    // Labels and expected inventory can change after queueing.
-                    let dpf_reprovision = mh_snapshot.host_snapshot.config.dpf.used_for_ingestion
+                    // A host can switch to DPF on this reprovision. An already
+                    // DPF-managed host revalidates deployment labels before restart.
+                    let managed_dpf_start = mh_snapshot.host_snapshot.config.dpf.used_for_ingestion
                         && matches!(reprov_state, ReprovisionState::DpfStates { .. });
-                    if dpf_reprovision {
+                    let mut nic_reserved = false;
+                    if managed_dpf_start {
                         let already_started = mh_snapshot
                             .dpu_snapshots
                             .iter()
@@ -1588,37 +1712,42 @@ impl MachineStateHandler {
                                 .await;
                             }
                         }
-                        let Some(current) = self
+                        let Some((current, reserved)) = self
                             .claim_ready_dpf_reprovision(mh_snapshot, &reprov_state, ctx)
                             .await?
                         else {
                             return Ok(StateHandlerOutcome::wait(
-                                "DPU reprovision request or host changed during compatibility check"
+                                "retrying DPF reprovision after claim inputs changed or were busy"
                                     .to_string(),
                             ));
                         };
                         *mh_snapshot = current;
+                        nic_reserved = reserved;
                     }
-                    let mut dpus_for_reprov = vec![];
-                    for dpu_snapshot in &mh_snapshot.dpu_snapshots {
-                        if dpu_snapshot.reprovision_requested.is_some() {
+                    let mut reserved_dpus = HashSet::new();
+                    let dpus_for_reprov = mh_snapshot.dpu_snapshots.iter().filter(|dpu| {
+                        dpu.reprovision_requested.is_some() && (!nic_reserved || reserved_dpus.insert(dpu.id))
+                    }).collect_vec();
+                    let txn = if nic_reserved {
+                        Some(nic_firmware::idle::restart_reserved_dpus(
+                            mh_snapshot, &dpus_for_reprov, ctx.services,
+                        ).await?)
+                    } else {
+                        for dpu in &dpus_for_reprov {
                             handler_restart_dpu(
-                                dpu_snapshot,
-                                ctx,
-                                mh_snapshot.host_snapshot.config.dpf.used_for_ingestion,
-                            )
-                            .await?;
-                            if !dpf_reprovision {
+                                dpu, ctx, mh_snapshot.host_snapshot.config.dpf.used_for_ingestion,
+                            ).await?;
+                            if !managed_dpf_start {
                                 ctx.pending_db_writes.push(
                                     MachineWriteOp::UpdateDpuReprovisionStartTime {
-                                        machine_id: dpu_snapshot.id,
+                                        machine_id: dpu.id,
                                         time: Utc::now(),
                                     },
                                 );
                             }
-                            dpus_for_reprov.push(dpu_snapshot);
                         }
-                    }
+                        None
+                    };
 
                     set_managed_host_topology_update_needed(
                         ctx.pending_db_writes,
@@ -1635,8 +1764,8 @@ impl MachineStateHandler {
                             .collect(),
                     )?;
 
-                    if dpf_reprovision {
-                        return Ok(StateHandlerOutcome::transition(next_state));
+                    if managed_dpf_start {
+                        return Ok(StateHandlerOutcome::transition(next_state).with_txn_opt(txn));
                     }
                     let health_override = create_host_update_health_report_dpufw();
 
@@ -3138,11 +3267,13 @@ impl MachineStateHandler {
         state: &ManagedHostStateSnapshot,
         ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
         host_machine_id: &HostMachineId,
-    ) -> Result<Option<ManagedHostState>, StateHandlerError> {
+        reserved_restart: bool,
+    ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
         let next_state: Option<ManagedHostState>;
 
         // Pending force deletion may restart recovery, but must leave queued DPU requests unstarted.
         // Persisted active substates also identify recovery when the DPU request has no start time.
+        let mut reserved_dpus = HashSet::new();
         let dpus_for_reprov = state
             .dpu_snapshots
             .iter()
@@ -3159,6 +3290,7 @@ impl MachineStateHandler {
                         )
                 })
             })
+            .filter(|dpu| !reserved_restart || reserved_dpus.insert(dpu.id))
             .collect_vec();
 
         match managed_state {
@@ -3232,18 +3364,38 @@ impl MachineStateHandler {
             }
         };
 
-        if next_state.is_some() {
-            // Restart all DPUs, sit back and relax.
+        if let Some(next_state) = next_state {
+            let outcome = StateHandlerOutcome::transition(next_state);
+            let txn = if reserved_restart {
+                // Each accepted command survives a later sibling failure. Keep the final
+                // generation fence through the state transition and new start timestamps.
+                Some(
+                    nic_firmware::idle::restart_reserved_dpus(
+                        state,
+                        &dpus_for_reprov,
+                        ctx.services,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             for dpu in dpus_for_reprov {
                 ctx.pending_db_writes
                     .push(MachineWriteOp::UpdateDpuReprovisionStartTime {
                         machine_id: dpu.id,
                         time: Utc::now(),
                     });
-                handler_restart_dpu(dpu, ctx, state.host_snapshot.config.dpf.used_for_ingestion)
+                if !reserved_restart {
+                    handler_restart_dpu(
+                        dpu,
+                        ctx,
+                        state.host_snapshot.config.dpf.used_for_ingestion,
+                    )
                     .await?;
+                }
             }
-            return Ok(next_state);
+            return Ok(Some(outcome.with_txn_opt(txn)));
         }
 
         Ok(None)
@@ -3335,6 +3487,15 @@ fn need_host_fw_upgrade(
         .cloned()
 }
 
+/// A committed DPU start prevents changing the NIC reservation on a later iteration.
+fn dpu_reprovision_has_started(snapshot: &ManagedHostStateSnapshot) -> bool {
+    snapshot.dpu_snapshots.iter().any(|dpu| {
+        dpu.reprovision_requested
+            .as_ref()
+            .is_some_and(|request| request.started_at.is_some())
+    })
+}
+
 /// This function checks if reprovisioning is requested of a given DPU or not.
 fn dpu_reprovisioning_needed(dpu_snapshots: &[DpuMachine]) -> bool {
     dpu_snapshots
@@ -3360,6 +3521,8 @@ fn managed_host_reset_needed(state: &ManagedHostStateSnapshot) -> bool {
 async fn handle_restart_verification(
     mh_snapshot: &ManagedHostStateSnapshot,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
+    combined_dpu_restart: bool,
+    dispatch_pending: bool,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
     const MAX_VERIFICATION_ATTEMPTS: i32 = 2;
 
@@ -3471,9 +3634,33 @@ async fn handle_restart_verification(
         }
 
         if verification_attempts >= MAX_VERIFICATION_ATTEMPTS {
-            set_power(&host_bmc, ResetType::ForceRestart)
-                .await
-                .map_err(|e| platform_error("restart host", e))?;
+            // Discovered already checks the Scout boot callback before using its
+            // platform-specific reachability retry. A second reset here could
+            // invalidate a callback from the boot that completed DPU maintenance.
+            let scout_owns_recovery = matches!(
+                mh_snapshot.managed_state,
+                ManagedHostState::HostInit {
+                    machine_state: MachineState::Discovered {
+                        skip_reboot_wait: false
+                    },
+                }
+            ) && mh_snapshot.host_snapshot.config.dpf.used_for_ingestion
+                && db::nic_firmware::baseline::find(
+                    &ctx.services.db_pool,
+                    mh_snapshot.host_snapshot.id,
+                )
+                .await?
+                .is_some_and(|baseline| baseline.is_unsubmitted_idle_check());
+            if !scout_owns_recovery {
+                set_power(&host_bmc, ResetType::ForceRestart)
+                    .await
+                    .map_err(|e| platform_error("restart host", e))?;
+                tracing::info!(
+                    "Issued force-restart for host {} after {} failed verifications",
+                    mh_snapshot.host_snapshot.id,
+                    verification_attempts
+                );
+            }
 
             ctx.pending_db_writes
                 .push(MachineWriteOp::UpdateRestartVerificationStatus {
@@ -3483,11 +3670,6 @@ async fn handle_restart_verification(
                     attempts: 0,
                 });
 
-            tracing::info!(
-                "Issued force-restart for host {} after {} failed verifications",
-                mh_snapshot.host_snapshot.id,
-                verification_attempts
-            );
             if let ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { preparation },
             } = &mh_snapshot.managed_state
@@ -3542,11 +3724,39 @@ async fn handle_restart_verification(
         ))));
     }
 
-    // Check DPUs
     let mut pending_message = Vec::new();
     let mut dpu_verification_updated = false;
 
+    // SKU verification can leave Ready before the DPU batch commits its transition.
+    // Let it run through rediscovery and boot configuration before resuming DPU dispatch.
+    let interrupted_dispatch = matches!(
+        mh_snapshot.managed_state,
+        ManagedHostState::BomValidating { .. }
+            | ManagedHostState::HostInit {
+                machine_state: MachineState::Discovered {
+                    skip_reboot_wait: true
+                }
+            }
+            | ManagedHostState::BootConfiguring { .. }
+    );
+    let mut reserved_dpus = HashSet::new();
     for dpu in &mh_snapshot.dpu_snapshots {
+        if interrupted_dispatch
+            && dpu
+                .reprovision_requested
+                .as_ref()
+                .is_some_and(|request| request.restart_accepted_for(mh_snapshot.host_snapshot.id))
+        {
+            continue;
+        }
+        if combined_dpu_restart
+            && (!reserved_dpus.insert(dpu.id)
+                || (dispatch_pending && dpu.reprovision_requested.is_some()))
+        {
+            // Finish dispatching this generation first. A sibling's accepted command
+            // must not be retried while another sibling still needs its first send.
+            continue;
+        }
         if let Some(last_reboot) = dpu.status.last_reboot_requested
             && last_reboot.restart_verified == Some(false)
         {
@@ -3605,8 +3815,49 @@ async fn handle_restart_verification(
                     });
                 tracing::info!("Restart verified for DPU {}", dpu.id);
             } else if verification_attempts >= MAX_VERIFICATION_ATTEMPTS {
+                if combined_dpu_restart
+                    && wait(
+                        &last_reboot.time,
+                        ctx.services
+                            .site_config
+                            .machine_state_controller
+                            .dpu_wait_time,
+                    )
+                {
+                    pending_message.push(format!(
+                        "waiting for DPU {} to settle after restart",
+                        dpu.id
+                    ));
+                    continue;
+                }
                 let restart = async {
-                    let bmc = ctx.services.connect_bmc(dpu).await?;
+                    let bmc = if combined_dpu_restart {
+                        let access = ctx.services.bmc_access_info_for_machine(dpu).await?;
+                        let bmc = ctx
+                            .services
+                            .connect_bmc_at(dpu.id.into(), &access, MutationRetries::None)
+                            .await?;
+                        // A newer operator Restart can commit during the event-log read.
+                        // Recheck the generation and reboot record before authorizing this retry.
+                        let current = db::machine::find_one(
+                            &ctx.services.db_pool,
+                            &dpu.id,
+                            Default::default(),
+                        )
+                        .await?;
+                        if current.is_none_or(|current| {
+                            current.state.version != dpu.state.version
+                                || current.reprovision_requested != dpu.reprovision_requested
+                                || current.status.last_reboot_requested != Some(last_reboot)
+                        }) {
+                            return Err(StateHandlerError::IterationInvalidated {
+                                source_ref: std::panic::Location::caller(),
+                            });
+                        }
+                        bmc
+                    } else {
+                        ctx.services.connect_bmc(dpu).await?
+                    };
                     set_power(&bmc, ResetType::ForceRestart)
                         .await
                         .map_err(|e| platform_error("reboot dpu", e))
@@ -3636,6 +3887,10 @@ async fn handle_restart_verification(
                     dpu.id,
                     verification_attempts
                 );
+                if combined_dpu_restart {
+                    // Settle this accepted retry before the next BMC request can fail.
+                    break;
+                }
             } else {
                 dpu_verification_updated = true;
                 ctx.pending_db_writes
@@ -3658,6 +3913,10 @@ async fn handle_restart_verification(
 
     if !pending_message.is_empty() {
         Ok(Some(StateHandlerOutcome::wait(pending_message.join(", "))))
+    } else if dpu_verification_updated && combined_dpu_restart {
+        Ok(Some(StateHandlerOutcome::wait_and_requeue(
+            "DPU restart verification updated; continuing combined maintenance".into(),
+        )))
     } else if dpu_verification_updated && queued_reboot_is_active {
         // Commit DPU verification (including any completed reset) before fallible
         // host reboot work. Otherwise a host error discards these writes and the
@@ -4066,16 +4325,17 @@ impl StateHandler for MachineStateHandler {
         }
 
         let mut result = if force_delete_restart_requested
-            && let Some(next_state) = self
+            && let Some(outcome) = self
                 .start_dpu_reprovision(
                     &mh_snapshot.managed_state,
                     mh_snapshot,
                     ctx,
                     host_machine_id,
+                    false,
                 )
                 .await?
         {
-            Ok(StateHandlerOutcome::transition(next_state))
+            Ok(outcome)
         } else if let Some((power_off_time, power_down_wait, record_dpu_power_on)) =
             force_delete_power_recovery
         {
@@ -9834,7 +10094,13 @@ impl StateHandler for HostMachineStateHandler {
                     }
                 }
                 MachineState::CheckingNicFirmware { preparation } => {
-                    nic_firmware::initial::check(mh_snapshot, preparation, ctx).await
+                    nic_firmware::initial::check(
+                        mh_snapshot,
+                        preparation,
+                        self.host_handler_params.power_management_enabled,
+                        ctx,
+                    )
+                    .await
                 }
                 MachineState::Discovered {
                     skip_reboot_wait: skip_reboot,
@@ -14968,7 +15234,16 @@ async fn restart_dpu(
         }
     }
 
-    let power_state = dpu_restart_power_state(&bmc).await?;
+    restart_dpu_power(machine, &bmc).await?;
+    Ok(())
+}
+
+/// Return the start of the accepted BMC request for event-log verification.
+async fn restart_dpu_power(
+    machine: &DpuMachine,
+    bmc: &BackendBmc,
+) -> Result<DateTime<Utc>, StateHandlerError> {
+    let power_state = dpu_restart_power_state(bmc).await?;
     let power_action = dpu_restart_power_action(machine, power_state)?;
     if power_action == ResetType::On {
         tracing::warn!(
@@ -14978,11 +15253,12 @@ async fn restart_dpu(
         );
     }
 
-    set_power(&bmc, power_action)
+    let requested_at = Utc::now();
+    set_power(bmc, power_action)
         .await
         .map_err(|error| platform_error("reboot dpu", error))?;
 
-    Ok(())
+    Ok(requested_at)
 }
 
 async fn dpu_restart_power_state(
@@ -15235,29 +15511,16 @@ pub async fn find_explored_refreshed_endpoint(
 // Also check that this is not some old request. The restart requested time must be greater than
 // last state change.
 fn can_restart_reprovision(dpu_snapshots: &[DpuMachine], version: ConfigVersion) -> bool {
-    let mut reprov_started = false;
-    let mut requested_at = vec![];
-    for dpu_snapshot in dpu_snapshots {
-        if let Some(reprov_req) = &dpu_snapshot.reprovision_requested {
-            if reprov_req.started_at.is_some() {
-                reprov_started = true;
-            }
-            requested_at.push(reprov_req.restart_reprovision_requested_at);
-        }
-    }
-
-    if !reprov_started {
-        return false;
-    }
-
-    // Get the latest time of restart requested.
-    requested_at.sort();
-
-    let Some(latest_requested_at) = requested_at.last() else {
-        return false;
-    };
-
-    dpu_reprovision_restart_requested_after_state_transition(version, *latest_requested_at)
+    let mut requests = dpu_snapshots
+        .iter()
+        .filter_map(|dpu| dpu.reprovision_requested.as_ref());
+    requests.clone().any(|request| request.started_at.is_some())
+        && requests.any(|request| {
+            dpu_reprovision_restart_requested_after_state_transition(
+                version,
+                request.restart_reprovision_requested_at,
+            )
+        })
 }
 
 fn is_machine_validation_requested(state: &ManagedHostStateSnapshot) -> bool {

@@ -5,17 +5,25 @@
 
 mod assessment;
 pub use assessment::{
-    Check, assess, current_inventory, recheck_qualified_cards, target_still_owned,
+    Check, assess, current_inventory, needs_post_dpu_check, recheck_qualified_cards,
+    target_still_owned,
 };
 use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
-use model::machine::HostMachine;
+use carbide_uuid::machine::HostMachineId;
+use chrono::{DateTime, TimeDelta, Utc};
+use config_version::ConfigVersion;
+use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
+use model::machine::nic_firmware::idle::{IdleFirmwareScout, hardware_wait_reason};
 use model::machine::status::{MlxDeviceObservation, managed_dpu_machine_ids};
+use model::machine::{HardwareInfoScope, HostMachine, LoadSnapshotOptions};
 use model::machine_interface::InterfaceType;
+use model::machine_pending_action::MachinePendingActionKind;
 use model::nic_firmware::{
     NicFirmwareCardSelector, NicFirmwareProfile, NicFirmwareProfileId, NicFirmwareResolution,
     NicFirmwareSelections, resolve_nic_firmware,
 };
+use sqlx::types::Json;
 
 use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
@@ -56,11 +64,12 @@ pub async fn lock_for_admission(txn: &mut crate::Transaction<'_>) -> DatabaseRes
     lock_catalog_for_read(txn).await
 }
 
-/// Defer before locking a host if catalog DDL or a SKU replacement would block
-/// the firmware assessment or its enriched machine snapshot.
+/// Acquire the catalog read locks without waiting for DDL or a SKU replacement.
+/// A caller that already holds machine locks must roll back on contention so the
+/// catalog writer can finish updating those machines.
 ///
 /// # Arguments
-/// * `txn` - Preparation or admission transaction, before it locks a machine.
+/// * `txn` - Preparation or admission transaction that will read the catalog.
 pub async fn lock_catalog_for_read(txn: &mut crate::Transaction<'_>) -> DatabaseResult<()> {
     let query = "LOCK TABLE nic_firmware_site_defaults, nic_firmware_profiles, machine_skus
                  IN ACCESS SHARE MODE NOWAIT";
@@ -69,6 +78,168 @@ pub async fn lock_catalog_for_read(txn: &mut crate::Transaction<'_>) -> Database
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
     Ok(())
+}
+
+/// Whether a post-DPU window can start its first NIC write under the current hardware policy.
+pub enum CombinedHardwareCheck {
+    /// Power policy, credential work and DPU service synchronization permit the write.
+    Eligible,
+    /// A concurrent policy change or reboot must settle before the decision.
+    Retry(&'static str),
+    /// Ready must handle this committed policy before the NIC update can proceed.
+    Blocked(&'static str),
+}
+
+/// Recheck power, credential and DPF service work before admission or release of an unsubmitted
+/// combined NIC check. Hold the policy stable until the caller's transition commits.
+///
+/// # Arguments
+/// * `txn` - Transaction holding the SKU catalog read lock and the host, interface
+///   and attached DPU locks.
+/// * `host` - Locked host in post-DPU NIC preparation.
+/// * `power_enabled` - Whether the Ready controller manages host power.
+/// * `dpf_enabled` - Whether Ready can rotate credentials on DPF-ingested hosts.
+pub async fn check_combined_hardware(
+    txn: &mut crate::Transaction<'_>,
+    host: HostMachineId,
+    power_enabled: bool,
+    dpf_enabled: bool,
+) -> DatabaseResult<CombinedHardwareCheck> {
+    if power_enabled && !crate::power_options::try_lock_for_read(&host, txn).await? {
+        return Ok(CombinedHardwareCheck::Retry(
+            "waiting for host power policy update",
+        ));
+    }
+    let snapshot = crate::managed_host::load_snapshot_with_hardware_info_scope(
+        txn,
+        &host.into(),
+        LoadSnapshotOptions {
+            include_instance_data: false,
+            ..Default::default()
+        },
+        HardwareInfoScope::WithoutComponents,
+    )
+    .await?
+    .ok_or_else(|| DatabaseError::NotFoundError {
+        kind: "Host",
+        id: host.to_string(),
+    })?;
+    let reason = if let Some(reason) = hardware_wait_reason(&snapshot, power_enabled, dpf_enabled) {
+        reason
+    } else if crate::machine_pending_action::is_outstanding(
+        txn,
+        &host,
+        MachinePendingActionKind::DpuServiceSync,
+    )
+    .await?
+    {
+        // The host lock fences the watcher's foreign-key insert until this decision commits.
+        "waiting for DPF service synchronization"
+    } else {
+        return Ok(CombinedHardwareCheck::Eligible);
+    };
+    // A DPU reboot may have been queued after the controller's snapshot.
+    // Keep the window until the verifier settles it before returning to Ready.
+    if snapshot.dpu_snapshots.iter().any(|dpu| {
+        dpu.status
+            .last_reboot_requested
+            .is_some_and(|request| request.restart_verified == Some(false))
+    }) {
+        return Ok(CombinedHardwareCheck::Retry(
+            "waiting for DPU reboot verification",
+        ));
+    }
+    Ok(CombinedHardwareCheck::Blocked(reason))
+}
+
+/// Record physical Scout contact during NIC preparation on a DPF-ingested host.
+/// An unsubmitted DPF reservation also saves the transport capability for its first NIC write.
+/// Returns the locked controller revision and whether Scout should collect idle inventory.
+///
+/// # Arguments
+/// * `txn` - Poll transaction, rolled back if authentication or the revision check fails.
+/// * `host` - Physical host issuing the poll.
+/// * `site_cache_supported` - Capability advertised on this individual poll.
+pub async fn record_checking_scout_contact(
+    txn: &mut crate::Transaction<'_>,
+    host: HostMachineId,
+    site_cache_supported: bool,
+) -> DatabaseResult<(ConfigVersion, bool)> {
+    // Ordinary ingestion and release can update contact without loading historical cards.
+    let query = "UPDATE machines SET last_scout_contact_time=NOW() WHERE id=$1
+                 AND (nic_firmware_baseline #>> '{idle_update,state}') IS DISTINCT FROM 'started'
+                 RETURNING controller_state_version";
+    if let Some(revision) = sqlx::query_scalar(query)
+        .bind(host)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+    {
+        return Ok((revision, false));
+    }
+    // A standalone idle update also saves Started. Only a DPF reservation with
+    // no enrolled cards needs special Scout handling after reboot.
+    let query = "SELECT nic_firmware_baseline FROM machines WHERE id=$1 FOR NO KEY UPDATE";
+    let baseline: Option<Json<NicFirmwareBaseline>> = sqlx::query_scalar(query)
+        .bind(host)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if !baseline
+        .as_deref()
+        .is_some_and(NicFirmwareBaseline::is_unsubmitted_idle_check)
+    {
+        let revision =
+            crate::machine::update_scout_contact_time(&host.into(), txn.as_mut()).await?;
+        return Ok((revision, false));
+    }
+    // NOW() is the poll transaction's start. A delayed writer must not replace
+    // a later poll. Older Core can move the heartbeat without updating the sample.
+    // If two samples have the same timestamp, lack of support takes precedence.
+    let query = "UPDATE machines SET last_scout_contact_time=GREATEST(last_scout_contact_time, NOW()),
+                 nic_firmware_scout = CASE
+                    WHEN GREATEST(last_scout_contact_time, (nic_firmware_scout->>'last_seen')::timestamptz, NOW()) = NOW()
+                    THEN jsonb_build_object('last_seen', NOW(), 'site_cache_supported',
+                         $2::boolean AND ((nic_firmware_scout->>'last_seen')::timestamptz IS DISTINCT FROM NOW()
+                                          OR (nic_firmware_scout->>'site_cache_supported')::boolean))
+                    ELSE nic_firmware_scout END
+                 WHERE id=$1 RETURNING controller_state_version";
+    let revision = sqlx::query_scalar(query)
+        .bind(host)
+        .bind(site_cache_supported)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok((revision, true))
+}
+
+/// Read the physical Scout's SiteCache advertisement for this maintenance window.
+/// A sample from this boot is required to admit its first NIC write.
+///
+/// # Arguments
+/// * `db` - Reader under the admission or controller transaction's host lock.
+/// * `host` - Unassigned host with a reserved idle NIC update.
+/// * `after` - Latest preparation, reboot, or hardware-command cutoff.
+/// * `timeout` - Site's physical Scout reporting timeout.
+async fn checking_site_cache_support(
+    db: impl DbReader<'_>,
+    host: HostMachineId,
+    after: DateTime<Utc>,
+    timeout: TimeDelta,
+) -> DatabaseResult<Option<bool>> {
+    // A poll served by an older Core can update the heartbeat alone. Its
+    // contact supersedes the previous capability until a physical Scout confirms it.
+    let query =
+        "SELECT CASE WHEN (nic_firmware_scout->>'last_seen')::timestamptz = last_scout_contact_time
+                 THEN nic_firmware_scout END, clock_timestamp() FROM machines WHERE id=$1";
+    let (scout, now): (Option<Json<IdleFirmwareScout>>, DateTime<Utc>) = sqlx::query_as(query)
+        .bind(host)
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(scout
+        .filter(|scout| scout.last_seen > after && scout.is_recent(now, timeout))
+        .map(|scout| scout.site_cache_supported))
 }
 
 /// Check retained whole-host inventory for work worth preparing on an idle host.
@@ -428,8 +599,78 @@ mod tests {
         }
     }
 
-    /// The idle candidate filter reuses current observations without another
-    /// scan, but neither a previous boot nor missing inventory proves no work.
+    /// A late positive poll must not supersede a newer Scout's refusal on a reserved host.
+    #[crate::sqlx_test]
+    async fn checking_scout_capability_respects_poll_order_and_freshness(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        use crate::TransactionVending as _;
+
+        let id: HostMachineId = machine_snapshot::host_machine_id().into();
+        sqlx::query(r#"INSERT INTO machines (id, dpf, nic_firmware_baseline)
+                       VALUES ($1, '{"used_for_ingestion":true}',
+                         '{"cards":[],"writes":[],"restoring":null,"idle_update":{"state":"started"},
+                           "initial_preparation":{"Requalifying":{"cards":[]}}}')"#)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        // Older Core and newer Core both date a poll at BEGIN. The earlier
+        // transaction has not taken the machine row when the second poll commits.
+        let mut earlier = pool.txn_begin().await?;
+        let first: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+            .fetch_one(earlier.as_mut())
+            .await?;
+        let mut newer = pool.txn_begin().await?;
+        let second: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+            .fetch_one(newer.as_mut())
+            .await?;
+        assert!(first < second);
+        assert!(
+            record_checking_scout_contact(&mut newer, id, false)
+                .await?
+                .1
+        );
+        newer.commit().await?;
+        assert!(
+            record_checking_scout_contact(&mut earlier, id, true)
+                .await?
+                .1
+        );
+        earlier.commit().await?;
+        let window = TimeDelta::minutes(5);
+        assert_eq!(
+            checking_site_cache_support(&pool, id, first, window).await?,
+            Some(false)
+        );
+        // A poll at the reboot or inventory cutoff cannot qualify the next boot.
+        assert_eq!(
+            checking_site_cache_support(&pool, id, second, window).await?,
+            None
+        );
+
+        // An older positive on the same boot still agrees with its heartbeat,
+        // but expires without another physical poll.
+        let aged = second - window - window;
+        sqlx::query(
+            "UPDATE machines SET last_scout_contact_time=$2, nic_firmware_scout=$3 WHERE id=$1",
+        )
+        .bind(id)
+        .bind(aged)
+        .bind(Json(IdleFirmwareScout {
+            last_seen: aged,
+            site_cache_supported: true,
+        }))
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            checking_site_cache_support(&pool, id, aged - window, window).await?,
+            None
+        );
+        Ok(())
+    }
+
+    /// Idle preparation can ask for another inventory. Reserving a DPU window
+    /// requires a current collection that identifies a NIC write.
     #[crate::sqlx_test]
     async fn idle_candidates_use_only_current_retained_inventory(
         pool: sqlx::PgPool,
@@ -461,6 +702,8 @@ mod tests {
             received_at: Some(now),
             devices: vec![card(1)],
         };
+        let mut partial = current.clone();
+        partial.devices[0].psid = None;
         let mut older_version = current.clone();
         older_version.devices[0].fw_version_running = Some("older".into());
         let mut replacement = current.clone();
@@ -483,6 +726,7 @@ mod tests {
             &host,
             &mut pending,
             FirmwareDeliveryMode::Direct,
+            chrono::Duration::minutes(5),
             |_, _| Ok(None),
         )
         .await?
@@ -493,23 +737,58 @@ mod tests {
             baseline.remember_current(approvals);
         })
         .await?;
-        for (scenario, report, last_reboot, expected) in [
+        let baseline = crate::nic_firmware::baseline::find(&mut txn, host.id)
+            .await?
+            .unwrap();
+        // The outdated card below qualifies only when platform policy accepts its write.
+        host.status.mlx_device_observation = Some(older_version.clone());
+        assert!(!needs_post_dpu_check(&mut txn, &host, &baseline, |_, _| false).await?);
+        for (scenario, report, last_reboot, needs_preflight, needs_window) in [
             // The saved approval and current running image agree.
-            ("approved and current", Some(current.clone()), None, false),
+            (
+                "approved and current",
+                Some(current.clone()),
+                None,
+                false,
+                false,
+            ),
             // A replacement incompatible with the saved policy still needs preparation.
-            ("incompatible replacement", Some(replacement), None, true),
+            (
+                "incompatible replacement",
+                Some(replacement),
+                None,
+                true,
+                false,
+            ),
             // The first card's approval does not cover a newly discovered second card.
-            ("second card unapproved", Some(second_card), None, true),
+            (
+                "second card unapproved",
+                Some(second_card),
+                None,
+                true,
+                false,
+            ),
             // An accepted reboot invalidates the previous boot's current version.
-            ("previous boot", Some(current), Some(now), true),
+            ("previous boot", Some(current), Some(now), true, false),
             // Installed firmware alone cannot prove the running image changed.
-            ("older running image", Some(older_version), None, true),
+            ("older running image", Some(older_version), None, true, true),
             // An existing approval does not replace a missing collection.
-            ("missing inventory", None, None, true),
+            ("missing inventory", None, None, true, false),
+            // A machine selection needs the card's PSID to identify its firmware image.
+            ("partial inventory", Some(partial), None, true, false),
         ] {
             host.status.mlx_device_observation = report;
             host.status.last_reboot_time = last_reboot;
-            assert_eq!(needs_update(&mut txn, &host).await?, expected, "{scenario}");
+            assert_eq!(
+                needs_update(&mut txn, &host).await?,
+                needs_preflight,
+                "{scenario}"
+            );
+            assert_eq!(
+                needs_post_dpu_check(&mut txn, &host, &baseline, |_, _| true).await?,
+                needs_window,
+                "{scenario}"
+            );
         }
         txn.commit().await?;
         Ok(())
@@ -547,7 +826,7 @@ mod tests {
         .await?;
         let mut pending = preparation(chrono::Utc::now());
         assert!(
-            matches!(assess(&mut txn, &host, &mut pending, FirmwareDeliveryMode::Direct, |_, _| panic!("no selected cards")).await?, Check::Current(cards) if cards.is_empty())
+            matches!(assess(&mut txn, &host, &mut pending, FirmwareDeliveryMode::Direct, chrono::Duration::minutes(5), |_, _| panic!("no selected cards")).await?, Check::Current(cards) if cards.is_empty())
         );
         let saved = crate::nic_firmware::baseline::find(&mut txn, host.id)
             .await?
@@ -567,6 +846,7 @@ mod tests {
                 &host,
                 &mut pending,
                 FirmwareDeliveryMode::Direct,
+                chrono::Duration::minutes(5),
                 |_, _| panic!("no selected cards")
             )
             .await?,
@@ -659,6 +939,7 @@ mod tests {
                         &host,
                         &mut pending,
                         FirmwareDeliveryMode::Direct,
+                        chrono::Duration::minutes(5),
                         |_, _| Ok(Some(fixtures::operation().options)),
                     )
                     .await?,
@@ -673,6 +954,7 @@ mod tests {
                 &host,
                 &mut pending,
                 FirmwareDeliveryMode::Direct,
+                chrono::Duration::minutes(5),
                 |_, _| Ok(Some(fixtures::operation().options)),
             )
             .await?
@@ -754,6 +1036,7 @@ mod tests {
                         &host,
                         &mut pending,
                         FirmwareDeliveryMode::Direct,
+                        chrono::Duration::minutes(5),
                         |_, _| Ok(Some(fixtures::operation().options)),
                     )
                     .await?,
@@ -845,6 +1128,7 @@ mod tests {
                 &host,
                 &mut pending,
                 FirmwareDeliveryMode::Direct,
+                chrono::Duration::minutes(5),
                 |_, _| Ok(None),
             )
             .await?;
@@ -921,6 +1205,7 @@ mod tests {
                 host,
                 pending,
                 FirmwareDeliveryMode::SiteCache,
+                chrono::Duration::minutes(5),
                 |_, _| Ok(Some(fixtures::operation().options)),
             )
             .await
@@ -945,6 +1230,7 @@ mod tests {
             &host,
             &mut pending,
             FirmwareDeliveryMode::SiteCache,
+            chrono::Duration::minutes(5),
             |selected, changes| {
                 assert_eq!(selected.len(), 1);
                 assert!(changes.is_empty());
@@ -996,6 +1282,30 @@ mod tests {
         ));
         assert_eq!(pending.preflight_inventory_received_at, Some(later));
         assert_eq!(pending.targets[0].lockdown, None);
+        // A fresh status cannot admit a locked card without a usable site key.
+        pending.targets[0].lockdown = Some(NicFirmwareLockdownStatus::Locked);
+        assert!(matches!(
+            check(&mut txn, &host, &mut pending).await?,
+            Check::PolicyBlocked
+        ));
+        assert_eq!(
+            pending.diagnostic.as_deref(),
+            Some("locked NIC has no enrolled lockdown key version")
+        );
+        // A key rotation already in progress can settle without a policy change.
+        crate::credential_rotation::mark_device_rotating_to_version(
+            txn.as_mut(),
+            host.status.mlx_device_observation.as_ref().unwrap().devices[0]
+                .base_mac
+                .unwrap(),
+            crate::credential_rotation::CredentialRotationType::LockdownIkm,
+            1,
+        )
+        .await?;
+        assert!(matches!(
+            check(&mut txn, &host, &mut pending).await?,
+            Check::Waiting
+        ));
         pending.targets[0].lockdown = Some(NicFirmwareLockdownStatus::Unlocked);
         let Check::Update { current, operation } = check(&mut txn, &host, &mut pending).await?
         else {
