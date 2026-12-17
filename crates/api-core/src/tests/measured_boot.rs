@@ -22,8 +22,9 @@ pub(in crate::tests) mod tests {
     use common::api_fixtures::tpm_attestation::{
         AK_NAME, AK_NAME_SERIALIZED, AK_PUB_SERIALIZED, AK_PUB_SERIALIZED_2, ATTEST_SERIALIZED,
         ATTEST_SERIALIZED_2, ATTEST_SERIALIZED_SHORT, CRED_SERIALIZED, EK_CERT_SERIALIZED,
-        EK_PUB_SERIALIZED, PCR_VALUES, PCR_VALUES_SHORT, SESSION_KEY, SIGNATURE_SERIALIZED,
-        SIGNATURE_SERIALIZED_2, SIGNATURE_SERIALIZED_INVALID,
+        EK_PUB_SERIALIZED, NONCE_ATTEST_SERIALIZED, NONCE_SIGNATURE_SERIALIZED, PCR_VALUES,
+        PCR_VALUES_SHORT, SESSION_KEY, SIGNATURE_SERIALIZED, SIGNATURE_SERIALIZED_2,
+        SIGNATURE_SERIALIZED_INVALID,
     };
     use common::api_fixtures::{
         TestEnvOverrides, create_test_env, create_test_env_with_overrides, get_config,
@@ -190,25 +191,31 @@ pub(in crate::tests) mod tests {
         attestation_enabled: bool,
         approve_report: bool,
     ) -> eyre::Result<()> {
-        use measured_boot::pcr::PcrRegisterValue;
         let mut config = get_config();
         config.attestation_enabled = attestation_enabled;
         let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
         let mut txn = env.db_txn().await;
         let id = create_quote_machine(&mut txn, &env).await?;
         if approve_report {
-            let values = [PcrRegisterValue {
-                pcr_register: 0,
-                sha_any: hex::encode(PCR_VALUES[0]),
-            }];
-            let report = db::measured_boot::report::new(&mut txn, id, &values).await?;
-            db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+            approve_quote_pcr0(&mut txn, id).await?;
         }
         txn.commit().await?;
         let response = env.api.attest_quote(valid_quote(id)).await?.into_inner();
         let expect_certificate = !attestation_enabled || approve_report;
         assert_eq!(response.success, expect_certificate);
         assert_eq!(response.machine_certificate.is_some(), expect_certificate);
+        Ok(())
+    }
+
+    async fn approve_quote_pcr0(txn: &mut db::Transaction<'_>, id: MachineId) -> eyre::Result<()> {
+        use measured_boot::pcr::PcrRegisterValue;
+
+        let values = [PcrRegisterValue {
+            pcr_register: 0,
+            sha_any: hex::encode(PCR_VALUES[0]),
+        }];
+        let report = db::measured_boot::report::new(txn, id, &values).await?;
+        db::measured_boot::report::create_active_bundle(txn, &report, &None).await?;
         Ok(())
     }
 
@@ -250,13 +257,94 @@ pub(in crate::tests) mod tests {
 
     fn valid_quote(id: MachineId) -> tonic::Request<AttestQuoteRequest> {
         tonic::Request::new(AttestQuoteRequest {
-            attestation: ATTEST_SERIALIZED.to_vec(),
-            signature: SIGNATURE_SERIALIZED.to_vec(),
+            attestation: NONCE_ATTEST_SERIALIZED.to_vec(),
+            signature: NONCE_SIGNATURE_SERIALIZED.to_vec(),
             credential: CRED_SERIALIZED.to_vec(),
             pcr_values: PCR_VALUES.iter().map(|pcr| pcr.to_vec()).collect(),
             machine_id: Some(id),
             event_log: None,
         })
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn quote_nonce_binds_the_single_use_challenge(pool: sqlx::PgPool) -> eyre::Result<()> {
+        use db::attestation::secret_ak_pub;
+
+        let mut config = get_config();
+        config.attestation_enabled = true;
+        let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+        let credential = CRED_SERIALIZED.to_vec();
+        let mut other_credential = credential.clone();
+        other_credential[0] ^= 1;
+
+        let mut setup = env.db_txn().await;
+        let id = create_quote_machine(&mut setup, &env).await?;
+        approve_quote_pcr0(&mut setup, id).await?;
+        let ak_pub = secret_ak_pub::get_by_secret(&mut setup, &credential)
+            .await?
+            .expect("challenge fixture contains the signing key")
+            .ak_pub;
+        // Both challenges use the same AK, so signature verification succeeds with either one.
+        secret_ak_pub::insert(setup.as_mut(), &other_credential, &ak_pub).await?;
+        setup.commit().await?;
+
+        let legacy_quote = AttestQuoteRequest {
+            attestation: ATTEST_SERIALIZED.to_vec(),
+            signature: SIGNATURE_SERIALIZED.to_vec(),
+            ..valid_quote(id).into_inner()
+        };
+        let quote_for_other_challenge = AttestQuoteRequest {
+            credential: other_credential.clone(),
+            ..valid_quote(id).into_inner()
+        };
+
+        for (scenario, quote) in [
+            ("legacy nonce", legacy_quote),
+            ("nonce for another challenge", quote_for_other_challenge),
+        ] {
+            let error = env.api.attest_quote(Request::new(quote)).await.unwrap_err();
+            assert_eq!(error.code(), Code::Internal, "{scenario}");
+            assert_eq!(
+                error.message(),
+                "attest quote error: TPM quote nonce does not match the attestation challenge",
+                "{scenario}"
+            );
+        }
+        {
+            let mut observer = env.db_txn().await;
+            assert_eq!(
+                db::measured_boot::report::get_all_for_machine_id(&mut observer, id)
+                    .await?
+                    .len(),
+                1,
+                "only the seeded PCR0 report should exist"
+            );
+            assert!(
+                secret_ak_pub::get_by_secret(&mut observer, &other_credential)
+                    .await?
+                    .is_some()
+            );
+        }
+
+        let response = env.api.attest_quote(valid_quote(id)).await?.into_inner();
+        assert!(response.success);
+        assert!(response.machine_certificate.is_some());
+        let error = env.api.attest_quote(valid_quote(id)).await.unwrap_err();
+        assert_eq!(error.code(), Code::Internal);
+        assert_eq!(
+            error.message(),
+            "attest quote error: no attestation key found for the provided credential"
+        );
+
+        let mut observer = env.db_txn().await;
+        assert_eq!(
+            db::measured_boot::report::get_all_for_machine_id(&mut observer, id)
+                .await?
+                .len(),
+            2,
+            "the seeded report and one full quote report should exist"
+        );
+        Ok(())
     }
 
     #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
@@ -608,7 +696,7 @@ pub(in crate::tests) mod tests {
     use tss_esapi::traits::{Marshall, UnMarshall};
 
     use crate::CarbideError::AttestBindKeyError;
-    use crate::attestation::{verify_pcr_hash, verify_signature};
+    use crate::attestation::{parse_attestation, verify_pcr_hash, verify_signature};
 
     #[test]
     fn test_compare_pub_key_against_cert_corrupt_ek_pub_returns_error() {
@@ -958,9 +1046,10 @@ pub(in crate::tests) mod tests {
     fn test_verify_pcr_hash_attest_not_match_returns_false() {
         let mut pcr_values_copy = PCR_VALUES_SHORT;
         pcr_values_copy[0][10] = 255;
+        let attest = parse_attestation(&ATTEST_SERIALIZED_SHORT).unwrap();
 
         let res = verify_pcr_hash(
-            &ATTEST_SERIALIZED_SHORT,
+            &attest,
             &[pcr_values_copy[0].to_vec(), pcr_values_copy[1].to_vec()],
         );
 
@@ -972,8 +1061,9 @@ pub(in crate::tests) mod tests {
 
     #[test]
     fn test_verify_pcr_hash_success_returns_true() {
+        let attest = parse_attestation(&ATTEST_SERIALIZED_SHORT).unwrap();
         let res = verify_pcr_hash(
-            &ATTEST_SERIALIZED_SHORT,
+            &attest,
             &[PCR_VALUES_SHORT[0].to_vec(), PCR_VALUES_SHORT[1].to_vec()],
         );
 
